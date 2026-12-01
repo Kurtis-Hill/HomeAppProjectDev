@@ -32,8 +32,13 @@ readonly class DevicePingRequestHandler
             self::PING_ENDPOINT
         );
 
-        $response = $this->deviceRequestHandler->handleDeviceRequest($deviceRequestEncapsulationDTO);
+        try {
+            $response = $this->deviceRequestHandler->handleDeviceRequest($deviceRequestEncapsulationDTO);
 
-        return $response->getStatusCode() === Response::HTTP_OK;
+            // The HTTP client is lazy: connection errors are only raised here
+            return $response->getStatusCode() === Response::HTTP_OK;
+        } catch (TransportExceptionInterface) {
+            return false;
+        }
     }
 }

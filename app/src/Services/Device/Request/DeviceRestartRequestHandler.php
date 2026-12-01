@@ -12,7 +12,7 @@ use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 
 readonly class DeviceRestartRequestHandler
 {
-    private const RESTART_ENDPOINT = 'restart';
+    private const RESTART_ENDPOINT = 'restart-device';
 
     public function __construct(
         private DeviceRequestHandlerInterface $deviceRequestHandler,

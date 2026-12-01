@@ -22,7 +22,7 @@ use Symfony\Component\Validator\Constraints as Assert;
 ]
 class Sensor
 {
-    public const DEFAULT_READING_INTERVAL = 6000;
+    public const DEFAULT_READING_INTERVAL = 60000;
 
     public const ALIAS  = 'sensors';
 
