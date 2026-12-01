@@ -6,6 +6,7 @@ use App\Builders\Device\Request\DeviceRequestEncapsulationBuilder;
 use App\Builders\Device\Request\DeviceSettingsRequestDTOBuilder;
 use App\Builders\Sensor\Request\SensorRequestBuilders\SensorTypeDataRequestEncapsulationDTOBuilder;
 use App\DTOs\Sensor\Request\SendRequests\SensorDataUpdate\SensorUpdateRequestDTOInterface;
+use App\Entity\Device\Devices;
 use App\Entity\Sensor\SensorTypes\Bmp;
 use App\Entity\Sensor\SensorTypes\Dallas;
 use App\Entity\Sensor\SensorTypes\Dht;
@@ -43,12 +44,17 @@ readonly class UpdateDeviceSensorDataHandler
      *
      * @throws SensorRequestException
      */
-    public function handleSensorsUpdateRequest(array $sensorUpdateRequestDTOs): bool
+    public function handleSensorsUpdateRequest(array $sensorUpdateRequestDTOs, ?Devices $device = null): bool
     {
         // need to order by so that bus sensors get added to the json in the correct order
         $sensorData = [];
         foreach ($sensorUpdateRequestDTOs as $sensorUpdateRequestDTO) {
-            $sensor = $this->sensorRepository->findOneBy(['sensorName' => $sensorUpdateRequestDTO->getSensorName()]);
+            // Sensor names are only unique per device, so scope the lookup when we know the device
+            $criteria = ['sensorName' => $sensorUpdateRequestDTO->getSensorName()];
+            if ($device !== null) {
+                $criteria['deviceID'] = $device;
+            }
+            $sensor = $this->sensorRepository->findOneBy($criteria);
             if ($sensor === null) {
                 throw new SensorNotFoundException(sprintf('Error processing sensor data to upload sensor not found, sensor name: %s', $sensorUpdateRequestDTO->getSensorName()));
             }

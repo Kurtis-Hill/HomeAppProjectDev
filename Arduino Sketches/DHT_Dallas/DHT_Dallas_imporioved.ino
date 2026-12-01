@@ -18,6 +18,30 @@
 
 #include "Adafruit_SHT31.h"
 
+// Build environment: set ENV to ENV_DEV for serial logging, ENV_PROD for none
+#define ENV_DEV 1
+#define ENV_PROD 2
+#define ENV ENV_DEV
+
+// In prod the log calls compile to nothing, so the strings don't take up
+// memory and the loop isn't slowed down waiting on the serial port
+#if ENV == ENV_DEV
+  #define LOG_BEGIN(baud) Serial.begin(baud)
+  #define LOG_PRINT(...) Serial.print(__VA_ARGS__)
+  #define LOG_PRINTLN(...) Serial.println(__VA_ARGS__)
+  #define LOG_PRINTF(...) Serial.printf(__VA_ARGS__)
+  #define LOG_WIFI_DIAG() WiFi.printDiag(Serial)
+#else
+  #define LOG_BEGIN(baud) do {} while (0)
+  #define LOG_PRINT(...) do {} while (0)
+  #define LOG_PRINTLN(...) do {} while (0)
+  #define LOG_PRINTF(...) do {} while (0)
+  #define LOG_WIFI_DIAG() do {} while (0)
+#endif
+
+// Used when a sensor's saved settings don't include a reading interval
+#define DEFAULT_READING_INTERVAL 60000UL
+
 #define MICRO_ESP_SERIAL 115200
 #define NODE_MCU_SERIAL 9600
 
@@ -102,12 +126,18 @@ struct DhtSensor {
   unsigned long interval[DHTS_ASSINGED_TO_DEVICE];
   unsigned long lastSentAt[DHTS_ASSINGED_TO_DEVICE];
   int pinNumber[DHTS_ASSINGED_TO_DEVICE];
+  int failedReads[DHTS_ASSINGED_TO_DEVICE];
   int sensorCount = 0;
   bool activeSensor = false;
   bool valuesAreSet = false;
   bool settingsJsonExists = false;
 };
 DhtSensor dhtSensor;
+
+// DHT22s can lock up after hours of running (often from relay switching noise);
+// after this many failed reads in a row the sensor is reset
+#define DHT_MAX_FAILED_READS 5
+#define DHT_RETRY_INTERVAL 5000UL
 
 // Dallas
 #define DALLASNNAME "Dallas"
@@ -628,10 +658,8 @@ void handleRoot() {
   server.send_P(200, "text/html", webpage);
 }
 
-
-
 bool setupNetworkConnection() {
-  Serial.println("Wifi connecting");
+  LOG_PRINTLN("Wifi connecting");
   WiFi.softAPdisconnect(true);
   WiFi.disconnect();
   
@@ -644,25 +672,25 @@ bool setupNetworkConnection() {
 }
 
 void createAccessPoint() {
-  Serial.println("Setting up wireless access point");
+  LOG_PRINTLN("Setting up wireless access point");
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(local_ip, gateway, netmask);
   WiFi.softAP(ACCESSPOINT_SSID, ACCESSPOINT_PASSWORD);
-  Serial.println("AP MODE Activated");
-  WiFi.printDiag(Serial);
+  LOG_PRINTLN("AP MODE Activated");
+  LOG_WIFI_DIAG();
 }
 
 
 bool connectToNetwork() {
   if(!SPIFFS.exists("/wifi.json")){
-    Serial.print("wifi.json not found");  
+    LOG_PRINT("wifi.json not found");  
     return false;
   }
-  Serial.println("wifi spiff extits");
+  LOG_PRINTLN("wifi spiff extits");
   
   String wifiCredentials = getSerializedSpiff("/wifi.json");
   if (wifiCredentials.length() == 0) {
-    Serial.println("no WIFI spiff data");
+    LOG_PRINTLN("no WIFI spiff data");
 
     return false;
   }
@@ -672,41 +700,41 @@ bool connectToNetwork() {
   String ssid = wifiDoc["ssid"].as<String>();
   String pass = wifiDoc["password"].as<String>();
   if (wifiDoc["ssid"].isNull()) {
-    Serial.println("No network SSID set, not attempting to connect");
+    LOG_PRINTLN("No network SSID set, not attempting to connect");
     return false;
   }
   
-  Serial.println(ssid); //@DEV
-  Serial.println(pass);
+  LOG_PRINTLN(ssid); //@DEV
+  LOG_PRINTLN(pass);
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, pass);
 
   const unsigned long connectTimeout = 35000UL;
   unsigned long connectStartedAt = millis();
-  Serial.printf("Connecting to wifi with a %lu millisecond timeout\n", connectTimeout);
+  LOG_PRINTF("Connecting to wifi with a %lu millisecond timeout\n", connectTimeout);
   while(WiFi.status() != WL_CONNECTED){
     // delay() yields to the ESP8266 background tasks; without it the watchdog resets the device
     delay(100);
-    Serial.print(".");
+    LOG_PRINT(".");
     if (millis() - connectStartedAt >= connectTimeout) {
-      Serial.println("Failed to connect to wifi network");
+      LOG_PRINTLN("Failed to connect to wifi network");
       break;
     }
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("Wifi connection made");
-    WiFi.printDiag(Serial);
-    Serial.print("Network IP Address: ");
-    Serial.println(WiFi.localIP());
-    Serial.println("saved ip address");
+    LOG_PRINTLN("Wifi connection made");
+    LOG_WIFI_DIAG();
+    LOG_PRINT("Network IP Address: ");
+    LOG_PRINTLN(WiFi.localIP());
+    LOG_PRINTLN("saved ip address");
     strlcpy(ipAddress, ipToString(WiFi.localIP()).c_str(), sizeof(ipAddress));
-    Serial.println(ipAddress);
+    LOG_PRINTLN(ipAddress);
     digitalWrite(WIFI_OFF_LED_PIN, LOW);
     return true;
   }
 
-  Serial.print("wasnt able to connect");
+  LOG_PRINT("wasnt able to connect");
   digitalWrite(WIFI_OFF_LED_PIN, HIGH);
   
   return false;
@@ -717,7 +745,7 @@ void handleWifiReconnectionAttempt() {
     return;
   }
   if (isDue(lastWifiAttemptAt, WIFI_RETRY_INTERVAL, millis())) {
-    Serial.println("handling wifi re connection");
+    LOG_PRINTLN("handling wifi re connection");
     bool connectionSuccess = setupNetworkConnection();
 
     // On success, reset so a later drop-out retries straight away
@@ -728,10 +756,10 @@ void handleWifiReconnectionAttempt() {
 
 // decode this json string (data) and place different parts in different spiffs, wifi and sensor data
 void handleSettingsUpdate(){
-  Serial.println("Handling settings update!!!!");
+  LOG_PRINTLN("Handling settings update!!!!");
   String data = server.arg("plain");
 
-  Serial.println("Getting derialized json data from post server args");
+  LOG_PRINTLN("Getting derialized json data from post server args");
   JsonDocument doc = getDeserializedJson(data, 2568);
 
   if (doc.isNull()) {
@@ -749,37 +777,37 @@ void handleSettingsUpdate(){
 
 
   if (!doc["wifi"].isNull()) {
-    Serial.println("Wifi credentials found in json setting values");
+    LOG_PRINTLN("Wifi credentials found in json setting values");
     wifiChanged = true;
     if (!saveWifiCredentials(doc["wifi"].as<JsonObject>())) {
-      Serial.println("No wifi crednetials saved");
+      LOG_PRINTLN("No wifi crednetials saved");
       wifiSuccess = false;
     }      
   }
 
   if (!doc["sensorData"].isNull()) {
-    Serial.println("Sensor data found in json attempting to save data");
+    LOG_PRINTLN("Sensor data found in json attempting to save data");
     sensorDataChanged = true;
     if (!saveSensorDataToSpiff(doc["sensorData"].as<JsonVariant>())) {
-      Serial.println("failed to save sensor data spiffs");
+      LOG_PRINTLN("failed to save sensor data spiffs");
       sensorDataSuccess = false;
     }
   }
 
   if (!doc["deviceCredentials"].isNull()) {
-    Serial.println("Device credentials found in json attempting to save data");
+    LOG_PRINTLN("Device credentials found in json attempting to save data");
     deviceCredenatialsChanged = true;
     if (!saveDeviceUserSettings(doc["deviceCredentials"].as<JsonObject>())) {
       deviceCredentialsSuccess = false;
     }  
   }
   
-  Serial.println("Finished saving credentials");
+  LOG_PRINTLN("Finished saving credentials");
   if (wifiSuccess == true && deviceCredentialsSuccess == true && sensorDataSuccess == true) {
-    Serial.println("All SPIFFS saved successfully");
+    LOG_PRINTLN("All SPIFFS saved successfully");
     server.send(200, "application/json", "{\"status\":\"ok\"}");
   } else if(wifiSuccess == false && deviceCredentialsSuccess == false && sensorDataSuccess == false) {
-    Serial.println("Errors detected while saving all SPIFFS");
+    LOG_PRINTLN("Errors detected while saving all SPIFFS");
     server.send(500, "application/json", "{\"status\":\"all updates failed\"}");
   } else {
     server.send(500, "application/json", "{\"status\":\"some updates failed\"}");
@@ -796,17 +824,17 @@ void handleSettingsUpdate(){
 
 bool saveWifiCredentials(JsonObject doc) {
    if (doc["ssid"].isNull()) {
-    Serial.println("Security is not trying to be set, empty values");
+    LOG_PRINTLN("Security is not trying to be set, empty values");
     return false;
   }
   
   const char* ssid = doc["ssid"].as<const char*>();
   const char* password = doc["password"].as<const char*>();
   if (SPIFFS.exists("/wifi.json")) {
-    Serial.println("wifi json was found removing current json");
+    LOG_PRINTLN("wifi json was found removing current json");
     SPIFFS.remove("/wifi.json");
   }
-  Serial.println("Security values are being set");
+  LOG_PRINTLN("Security values are being set");
   JsonDocument wifiDoc;
   
   wifiDoc["ssid"] = ssid;
@@ -815,42 +843,42 @@ bool saveWifiCredentials(JsonObject doc) {
   File configFile = SPIFFS.open("/wifi.json", "w");
 
   if(serializeJson(wifiDoc, configFile)) {
-    Serial.println("Wifi serialization save success");
+    LOG_PRINTLN("Wifi serialization save success");
   } else {
-    Serial.println("Serialization failure");
+    LOG_PRINTLN("Serialization failure");
     return false;
   }
   
   configFile.close();
-  Serial.println("Wifi spiff file saved & closed");
+  LOG_PRINTLN("Wifi spiff file saved & closed");
   
   return true;
 }
 
 bool saveDeviceUserSettings(JsonObject doc) {
-  Serial.println("Setting device user setting now with doc:");
-  Serial.println(doc["username"].as<String>());
+  LOG_PRINTLN("Setting device user setting now with doc:");
+  LOG_PRINTLN(doc["username"].as<String>());
   if (doc["username"].isNull()) {
-    Serial.println("No device user name sent in payload, not setting any values and using defaults");
+    LOG_PRINTLN("No device user name sent in payload, not setting any values and using defaults");
     return true;
   }
 
   if (SPIFFS.exists("/device.json")) {
-    Serial.println("device settings json was found removing current json");
+    LOG_PRINTLN("device settings json was found removing current json");
     SPIFFS.remove("/device.json");
   }
   
   File deviceSettingsSPIFF = SPIFFS.open("/device.json", "w");
 
   if(serializeJson(doc, deviceSettingsSPIFF)) {
-    Serial.println("Device settings serialization save success");
+    LOG_PRINTLN("Device settings serialization save success");
   } else {
-    Serial.println("Device settings Serialization failure");
+    LOG_PRINTLN("Device settings Serialization failure");
     return false;
   }
   
   deviceSettingsSPIFF.close();
-  Serial.println("Device settings SPIFF close, sucess");
+  LOG_PRINTLN("Device settings SPIFF close, sucess");
 
   return true; 
 }
@@ -859,31 +887,31 @@ bool saveDeviceUserSettings(JsonObject doc) {
 bool saveSensorDataToSpiff(JsonVariant doc) {
   if (!doc["dallas"].isNull()) {
     if (!saveDallasSensorData(doc["dallas"])) {   
-      Serial.println("failed to set Dallas Spiff");
+      LOG_PRINTLN("failed to set Dallas Spiff");
     }  
   }
 
   if (!doc["dht"].isNull()) {
     if (!saveDhtSensorData(doc["dht"])) {
-      Serial.println("No Dht data");
+      LOG_PRINTLN("No Dht data");
     }  
   }
 
   if (!doc["relay"].isNull()) {
     if (!saveRelaySensorData(doc["relay"])) {
-      Serial.println("No relay data");
+      LOG_PRINTLN("No relay data");
     }  
   }
 
   if (!doc["ldr"].isNull()) {
     if (!saveLdrSensorData(doc["ldr"])) {
-      Serial.println("No LDR data");
+      LOG_PRINTLN("No LDR data");
     }  
   }
 
   if (!doc["sht"].isNull()) {
     if (!saveShtSensorData(doc["sht"])) {
-      Serial.println("No SHT data");
+      LOG_PRINTLN("No SHT data");
     }    
   }
   
@@ -895,17 +923,17 @@ bool saveJsonToSpiff(const char* path, JsonVariant data) {
   File f = SPIFFS.open(path, "w");
   if (!serializeJson(data, f)) {
     f.close();
-    Serial.printf("Failed to serialize to %s\n", path);
+    LOG_PRINTF("Failed to serialize to %s\n", path);
     return false;
   }
   f.close();
-  Serial.printf("Saved %s\n", path);
+  LOG_PRINTF("Saved %s\n", path);
   return true;
 }
 
 bool saveLdrSensorData(JsonVariant ldrDoc) {
   if (ldrDoc[0]["sensorName"].isNull()) {
-    Serial.println("LDR: sensor name not set");
+    LOG_PRINTLN("LDR: sensor name not set");
     return false;
   }
   ldrData.valuesAreSet = false;
@@ -914,7 +942,7 @@ bool saveLdrSensorData(JsonVariant ldrDoc) {
 
 bool saveRelaySensorData(JsonVariant relayDoc) {
   if (relayDoc[0]["sensorName"].isNull()) {
-    Serial.println("Relay: sensor name not set");
+    LOG_PRINTLN("Relay: sensor name not set");
     return false;
   }
   relayData.valuesAreSet = false;
@@ -922,9 +950,9 @@ bool saveRelaySensorData(JsonVariant relayDoc) {
 }
 
 bool setRelayValues() {
-  Serial.println("Attempting to set relay values");
+  LOG_PRINTLN("Attempting to set relay values");
   if (!SPIFFS.exists("/relay.json")) {
-    Serial.print("No relay json found");
+    LOG_PRINT("No relay json found");
     return false;
   }
 
@@ -936,10 +964,10 @@ bool setRelayValues() {
   for(int i = 0; i < MAX_RELAYS; ++i) {
     if (relayDoc[i]["sensorName"].isNull()) {
       if (i == 0) {
-        Serial.println("Name check failed on first relay failed to set relay");    
+        LOG_PRINTLN("Name check failed on first relay failed to set relay");    
         return false;           
       }
-      Serial.println("Name check failed skipping relay this sensor");          
+      LOG_PRINTLN("Name check failed skipping relay this sensor");          
       continue;
     }
 
@@ -950,23 +978,23 @@ bool setRelayValues() {
     if (readingInterval) {
       relayData.interval[i] = readingInterval;  
     } else {
-      relayData.interval[i] = 6000;
+      relayData.interval[i] = DEFAULT_READING_INTERVAL;
     }
 
     strlcpy(relayData.sensorName[i], relayDoc[i]["sensorName"].as<const char*>(), sizeof(relayData.sensorName[i]));  
-    Serial.print("relay sensor name: ");
-    Serial.println(relayData.sensorName[i]);      
+    LOG_PRINT("relay sensor name: ");
+    LOG_PRINTLN(relayData.sensorName[i]);      
 
     relayData.pinNumber[i] = pinNumber;
-    Serial.printf("relay pin is: %d\n", relayData.pinNumber[i]);
+    LOG_PRINTF("relay pin is: %d\n", relayData.pinNumber[i]);
     pinMode(pinNumber, OUTPUT);
 
-    Serial.printf("relay interval is: %lu\n", relayData.interval[i]);
+    LOG_PRINTF("relay interval is: %lu\n", relayData.interval[i]);
     
     relayData.sensorCount++;
-    Serial.print("Is relay set and active: ");
+    LOG_PRINT("Is relay set and active: ");
     relayData.valuesAreSet = true;
-    Serial.println(relayData.activeSensor);
+    LOG_PRINTLN(relayData.activeSensor);
   }
 
   return true;
@@ -974,7 +1002,7 @@ bool setRelayValues() {
 
 bool saveDhtSensorData(JsonVariant dhtData) {
   if (dhtData[0]["sensorName"].isNull()) {
-    Serial.println("DHT: sensor name not set");
+    LOG_PRINTLN("DHT: sensor name not set");
     return false;
   }
   dhtSensor.valuesAreSet = false;
@@ -983,7 +1011,7 @@ bool saveDhtSensorData(JsonVariant dhtData) {
 
 bool saveDallasSensorData(JsonVariant dallasData) {
   if (dallasData[0]["sensorName"].isNull()) {
-    Serial.println("Dallas: sensor name not set");
+    LOG_PRINTLN("Dallas: sensor name not set");
     return false;
   }
   dallasTempData.valuesAreSet = false;
@@ -992,7 +1020,7 @@ bool saveDallasSensorData(JsonVariant dallasData) {
 
 bool saveShtSensorData(JsonVariant shtDoc) {
   if (shtDoc[0].isNull()) {
-    Serial.println("SHT: sensor data not set");
+    LOG_PRINTLN("SHT: sensor data not set");
     return false;
   }
   shtData.valuesAreSet = false;
@@ -1013,44 +1041,44 @@ String ipToString(IPAddress ip){
 
 void getExternalIP() {
   if (publicIpAddressRequestAttempts >= 5) {
-    Serial.printf("Public ip request attemps has exceeded maximum allowed of %d \n", publicIpAddressRequestAttempts);
+    LOG_PRINTF("Public ip request attemps has exceeded maximum allowed of %d \n", publicIpAddressRequestAttempts);
     return;
   }
   
   WiFiClient client;
   HTTPClient https;
-  Serial.printf(
+  LOG_PRINTF(
     "[HTTP] begin connecting to: %s \n",
     EXTERNAL_IP_URL
   );
   
   if (https.begin(client, EXTERNAL_IP_URL)) {
-    Serial.print("[HTTP] GET...\n");
+    LOG_PRINT("[HTTP] GET...\n");
     int httpCode = https.GET();
     ++publicIpAddressRequestAttempts;
     if (httpCode > 0) {
-      Serial.printf("[HTTP] GET... code: %d\n", httpCode);
+      LOG_PRINTF("[HTTP] GET... code: %d\n", httpCode);
       if (httpCode == HTTP_CODE_OK || httpCode == HTTP_CODE_MOVED_PERMANENTLY) {
         String payload = https.getString();
-        Serial.println("External IP Payload: ");
-        Serial.println(payload);
+        LOG_PRINTLN("External IP Payload: ");
+        LOG_PRINTLN(payload);
 
-        Serial.println("Attempting to deserialize externalIP");
+        LOG_PRINTLN("Attempting to deserialize externalIP");
         JsonDocument externalIP = getDeserializedJson(payload, 512);
 
         const char* extIp = externalIP["ip"].as<const char*>();
         strlcpy(publicIpAddress, extIp ? extIp : "", sizeof(publicIpAddress));
       } else {
-        Serial.println("Not expecting response code for getting external IP");
+        LOG_PRINTLN("Not expecting response code for getting external IP");
         delay(1000);
       }
     } else {
-        Serial.printf("[HTTP] GET... failed, error: %s\n", https.errorToString(httpCode).c_str());
+        LOG_PRINTF("[HTTP] GET... failed, error: %s\n", https.errorToString(httpCode).c_str());
         delay(1000);
     }
     https.end();
   } else {    
-    Serial.printf("[HTTP} Unable to connect\n");
+    LOG_PRINTF("[HTTP} Unable to connect\n");
     delay(1000);
   }
 }
@@ -1065,8 +1093,8 @@ String buildHomeAppUrl(String endpoint) {
   url += "/";
   url += endpoint;
 
-  Serial.print("url built: ");
-  Serial.println(url);
+  LOG_PRINT("url built: ");
+  LOG_PRINTLN(url);
   
   return url;
 }
@@ -1077,47 +1105,47 @@ String sendHomeAppHttpsRequest(
   String jsonData,
   bool addAuthHeader
 ) {
-  Serial.print("JSON data to send: ");
-  Serial.println(jsonData);
-  Serial.println("Building Https conn ection");
+  LOG_PRINT("JSON data to send: ");
+  LOG_PRINTLN(jsonData);
+  LOG_PRINTLN("Building Https conn ection");
   std::unique_ptr<BearSSL::WiFiClientSecure>client(new BearSSL::WiFiClientSecure);
   client->setFingerprint(fingerprint);
   HTTPClient https;
-  Serial.print("[HTTPS] begin connecting to: ");
-  Serial.println(url);
+  LOG_PRINT("[HTTPS] begin connecting to: ");
+  LOG_PRINTLN(url);
   
   https.begin(*client, url);
   https.addHeader("Content-Type", "application/json");
 
   if (addAuthHeader == true) {
-    Serial.println("adding auth header with token");
+    LOG_PRINTLN("adding auth header with token");
     char authHeader[520];
     snprintf(authHeader, sizeof(authHeader), "Bearer %s", token);
     https.addHeader("Authorization", authHeader);
   }
 
-  Serial.println("[HTTP] POST...");
+  LOG_PRINTLN("[HTTP] POST...");
   int httpCode = https.POST(jsonData);
 
   // cannnot try to re-login on 401 here because of a bug that is in the library so have to do it on next loop
   if (httpCode > 0) {
-    Serial.printf("[HTTP] POST... code: %d\n", httpCode);
+    LOG_PRINTF("[HTTP] POST... code: %d\n", httpCode);
     if (httpCode == HTTP_CODE_OK) {
       const String payload = https.getString();
-      Serial.print("received payload: ");
-      Serial.println(payload);
+      LOG_PRINT("received payload: ");
+      LOG_PRINTLN(payload);
       
       return payload;
     }
     if (httpCode == 401) {
-      Serial.println("device has failed to authenticate");
+      LOG_PRINTLN("device has failed to authenticate");
       deviceLoggedIn = false;
       const String payload = https.getString();
-      Serial.print("received payload: ");
-      Serial.println(payload);
+      LOG_PRINT("received payload: ");
+      LOG_PRINTLN(payload);
     }
   } else {
-      Serial.printf("[HTTP] POST... failed, error: %s%d\n", https.errorToString(httpCode).c_str(), httpCode);
+      LOG_PRINTF("[HTTP] POST... failed, error: %s%d\n", https.errorToString(httpCode).c_str(), httpCode);
   }
   https.end();
   
@@ -1125,13 +1153,13 @@ String sendHomeAppHttpsRequest(
 }
 
 bool registerDevice() {
-  Serial.println("Begining To Register Device");
+  LOG_PRINTLN("Begining To Register Device");
 
   JsonDocument registerDoc;
   registerDoc["ipAddress"] = ipAddress;
 
   if (registerDoc["ipAddress"].isNull()) {
-    Serial.println("ip address is null not sending request");
+    LOG_PRINTLN("ip address is null not sending request");
     return false;
   }
 
@@ -1139,12 +1167,12 @@ bool registerDevice() {
 
   serializeJson(registerDoc, jsonData);
 
-  Serial.print("serialized refresh token data to send");//@dev
-  Serial.print(jsonData);
+  LOG_PRINT("serialized refresh token data to send");//@dev
+  LOG_PRINT(jsonData);
 
   String url = buildHomeAppUrl(HOME_APP_REGISTER_DEVICE);
-  Serial.print("refresh token url: "); //@DEV
-  Serial.println(url);
+  LOG_PRINT("refresh token url: "); //@DEV
+  LOG_PRINTLN(url);
 
   String response = sendHomeAppHttpsRequest(url, jsonData, false);
   if (response == "" || response == "null") {
@@ -1158,7 +1186,7 @@ bool registerDevice() {
 
 
 bool deviceLogin() {
-  Serial.println("Logging device in");
+  LOG_PRINTLN("Logging device in");
 
   bool refreshTokenSuccess = handleRefreshTokens();
   if (refreshTokenSuccess == true) {
@@ -1166,7 +1194,7 @@ bool deviceLogin() {
   }
   
   if (!SPIFFS.exists("/device.json")) {    
-    Serial.println("Device json does not exist no longer attempting to login");
+    LOG_PRINTLN("Device json does not exist no longer attempting to login");
     
     return false;
   }
@@ -1176,14 +1204,14 @@ bool deviceLogin() {
   JsonDocument loginDoc = getDeserializedJson(deviceData, 512);
 
   if (loginDoc["username"].isNull()) {
-    Serial.println("device json username is empty failing login");
+    LOG_PRINTLN("device json username is empty failing login");
     return false;
   }
   
   loginDoc["ipAddress"] = ipAddress;
 
   if (publicIpAddress[0] != '\0') {
-    Serial.printf("addinng external ip to request: %s \n", publicIpAddress);
+    LOG_PRINTF("addinng external ip to request: %s \n", publicIpAddress);
     loginDoc["externalIpAddress"] = publicIpAddress;
   }
 
@@ -1194,7 +1222,7 @@ bool deviceLogin() {
   String payload = sendHomeAppHttpsRequest(url, jsonData, false);
 
   if (payload == "" || payload == "null") {
-    Serial.println("payload empty device has failed to login");
+    LOG_PRINTLN("payload empty device has failed to login");
     return false;
   }
   
@@ -1203,7 +1231,7 @@ bool deviceLogin() {
 
  bool handleRefreshTokens() {
   if (refreshToken[0] == '\0') {
-    Serial.println("refresh token was empty not attempting to refresh");
+    LOG_PRINTLN("refresh token was empty not attempting to refresh");
     return false;
   }
 
@@ -1211,7 +1239,7 @@ bool deviceLogin() {
   refreshTokenDoc["refreshToken"] = refreshToken;
 
   if (refreshTokenDoc["refreshToken"].isNull()) {
-    Serial.println("Refresh token to be sent it null");
+    LOG_PRINTLN("Refresh token to be sent it null");
     
     return false;
   }
@@ -1219,10 +1247,10 @@ bool deviceLogin() {
   String jsonData;
   serializeJson(refreshTokenDoc, jsonData);
 
-  Serial.printf("serialized refresh token data to send: %s \n", jsonData.c_str());//@dev
+  LOG_PRINTF("serialized refresh token data to send: %s \n", jsonData.c_str());//@dev
 
   String url = buildHomeAppUrl(HOMEAPP_REFRESH_TOKEN);
-  Serial.printf("refresh token url: %s \n", url.c_str()); //@DEV
+  LOG_PRINTF("refresh token url: %s \n", url.c_str()); //@DEV
   
   String tokens = sendHomeAppHttpsRequest(url, jsonData, false);
 
@@ -1235,11 +1263,11 @@ bool deviceLogin() {
 
 
 bool saveTokensFromLogin(String payload) {  
-  Serial.println("saving payload into tokens: ");
+  LOG_PRINTLN("saving payload into tokens: ");
 
   JsonDocument responseTokens = getDeserializedJson(payload, 2048);
-  Serial.println("token json"); // @DEV
-  Serial.println(responseTokens["token"].as<const char*>());
+  LOG_PRINTLN("token json"); // @DEV
+  LOG_PRINTLN(responseTokens["token"].as<const char*>());
   
   const char* tkn = responseTokens["token"].as<const char*>();
   const char* rtkn = responseTokens["refreshToken"].as<const char*>();
@@ -1249,16 +1277,16 @@ bool saveTokensFromLogin(String payload) {
   if (strcmp(token, "null") == 0 || token[0] == '\0' || strcmp(refreshToken, "null") == 0 || refreshToken[0] == '\0') {
     return false;
   }
-  Serial.println("Token: "); //@DEBUG
-  Serial.println(token);
-  Serial.println("refreshToken");
-  Serial.println(refreshToken);
+  LOG_PRINTLN("Token: "); //@DEBUG
+  LOG_PRINTLN(token);
+  LOG_PRINTLN("refreshToken");
+  LOG_PRINTLN(refreshToken);
 
   return true;
 }
 
 String buildIpAddressUpdateRequest() {
-  Serial.println("Building IP update request");
+  LOG_PRINTLN("Building IP update request");
   JsonDocument ipUpdateRequest;
 
   ipUpdateRequest["ipAddress"] = ipAddress;
@@ -1266,38 +1294,38 @@ String buildIpAddressUpdateRequest() {
   String jsonData;
   serializeJson(ipUpdateRequest, jsonData);
 
-  Serial.println("serialized json data");
-  Serial.println(jsonData);
+  LOG_PRINTLN("serialized json data");
+  LOG_PRINTLN(jsonData);
 
   return jsonData;
 }
 
 bool updateDeviceIPAddress() {
-  Serial.println("device ip address updating");
+  LOG_PRINTLN("device ip address updating");
   String url = buildHomeAppUrl(HOMEAPP_IP_UPDATE);
   String payload = buildIpAddressUpdateRequest();
   String response = sendHomeAppHttpsRequest(url, payload, true);
 
   if (response == "") {
-    Serial.println("response empty, failed to update IP Address");
+    LOG_PRINTLN("response empty, failed to update IP Address");
     return false;
   }
 
-  Serial.println("device update success");
+  LOG_PRINTLN("device update success");
   return true;
 }
 
 
 bool setLdrValues() {
-  Serial.println("Checking to see if ldr values are set");
+  LOG_PRINTLN("Checking to see if ldr values are set");
   if (!SPIFFS.exists("/ldr.json")) {
-    Serial.println("No ldr json found");
+    LOG_PRINTLN("No ldr json found");
     return false;
   }
   
   String ldrSensorSpiff = getSerializedSpiff("/ldr.json");
   
-  Serial.println("LDR SPIFF found");
+  LOG_PRINTLN("LDR SPIFF found");
   JsonDocument ldrDoc = getDeserializedJson(ldrSensorSpiff, 1024);
 
   ldrData.sensorCount = 0;
@@ -1311,49 +1339,49 @@ bool setLdrValues() {
       || ldrDoc[i]["sensorName"].isNull()
     ) {        
       if (i == 0) {
-        Serial.println("Name check failed on first ldr failed to set ldr");    
+        LOG_PRINTLN("Name check failed on first ldr failed to set ldr");    
         return false;           
       }
-      Serial.println("Name check failed skipping ldr this sensor");          
+      LOG_PRINTLN("Name check failed skipping ldr this sensor");          
       continue;
     }
 
     if (readingInterval) {
       ldrData.interval[i] = readingInterval;  
     } else {
-      ldrData.interval[i] = 6000;
+      ldrData.interval[i] = DEFAULT_READING_INTERVAL;
     }
 
     strlcpy(ldrData.sensorName[i], ldrDoc[i]["sensorName"].as<const char*>(), sizeof(ldrData.sensorName[i]));
-    Serial.print("ldr sensor name ");
-    Serial.println(ldrData.sensorName[i]);      
+    LOG_PRINT("ldr sensor name ");
+    LOG_PRINTLN(ldrData.sensorName[i]);      
 
     ldrData.pinNumber[i] = pinNumber;
-    Serial.printf("LDR pin is: %d\n", ldrData.pinNumber[i]);
+    LOG_PRINTF("LDR pin is: %d\n", ldrData.pinNumber[i]);
 
-    Serial.printf("LDR interval is: %lu\n", ldrData.interval[i]);
+    LOG_PRINTF("LDR interval is: %lu\n", ldrData.interval[i]);
 
     ++ldrData.sensorCount;
     ldrData.activeSensor = true;
   }
-    Serial.printf("Total amount of ldr sensor found: %d\n", ldrData.sensorCount);
+    LOG_PRINTF("Total amount of ldr sensor found: %d\n", ldrData.sensorCount);
     
-    Serial.println("marking LDR as active");
+    LOG_PRINTLN("marking LDR as active");
     ldrData.valuesAreSet = true;
     
     return true;
 }
 
 bool setShtValues() {
-  Serial.println("Checking to see if sht values are set");
+  LOG_PRINTLN("Checking to see if sht values are set");
   if (!SPIFFS.exists("/sht.json")) {
-    Serial.println("No sht json found");
+    LOG_PRINTLN("No sht json found");
     return false;
   }
   
   String shtSensorSpiff = getSerializedSpiff("/sht.json");
   
-  Serial.println("Sht SPIFF found");
+  LOG_PRINTLN("Sht SPIFF found");
   JsonDocument shtDoc = getDeserializedJson(shtSensorSpiff, 1024);
 
   shtData.sensorCount = 0;
@@ -1367,27 +1395,27 @@ bool setShtValues() {
       || shtDoc[i]["sensorName"].isNull()
     ) {        
       if (i == 0) {
-        Serial.println("Name check failed on first sht failed to set dht");    
+        LOG_PRINTLN("Name check failed on first sht failed to set dht");    
         return false;           
       }
-      Serial.println("Name check failed skipping sht this sensor");          
+      LOG_PRINTLN("Name check failed skipping sht this sensor");          
       continue;
     }
 
     if (readingInterval) {
       shtData.interval[i] = readingInterval;  
     } else {
-      shtData.interval[i] = 6000;
+      shtData.interval[i] = DEFAULT_READING_INTERVAL;
     }
 
     strlcpy(shtData.sensorName[i], shtDoc[i]["sensorName"].as<const char*>(), sizeof(shtData.sensorName[i]));
-    Serial.print("sht sensor name ");
-    Serial.println(shtData.sensorName[i]);      
+    LOG_PRINT("sht sensor name ");
+    LOG_PRINTLN(shtData.sensorName[i]);      
 
     shtData.pinNumber[i] = pinNumber;
-    Serial.printf("Sht pin is: %d\n", shtData.pinNumber[i]);
+    LOG_PRINTF("Sht pin is: %d\n", shtData.pinNumber[i]);
 
-    Serial.printf("Sht interval is: %lu\n", shtData.interval[i]);
+    LOG_PRINTF("Sht interval is: %lu\n", shtData.interval[i]);
 
     //Wire.begin(D1, D2);
     Wire.begin(5, 4);
@@ -1398,16 +1426,16 @@ bool setShtValues() {
     }
 
     if (!sht31[i]->begin(0x44)) {
-      Serial.println("Couldn't find SHT31");
+      LOG_PRINTLN("Couldn't find SHT31");
     } else {
       shtData.activeSensor = true;  
       shtData.sensorCount++;
       shtData.activeSensor = true;
-      Serial.println("marking SHT as active");
+      LOG_PRINTLN("marking SHT as active");
       shtData.valuesAreSet = true;
     }
   }
-    Serial.printf("Total amount of sht sensor found: %d\n", shtData.sensorCount);  
+    LOG_PRINTF("Total amount of sht sensor found: %d\n", shtData.sensorCount);  
     if (shtData.sensorCount > 0 ) {
       return true;  
     }
@@ -1417,15 +1445,15 @@ bool setShtValues() {
 
 //<!------------- DHT Functions --------------!>
 bool setDhtValues() {
-  Serial.println("Checking to see if dht values are set");
+  LOG_PRINTLN("Checking to see if dht values are set");
   if (!SPIFFS.exists("/dht.json")) {
-    Serial.println("No dht json found");
+    LOG_PRINTLN("No dht json found");
     return false;
   }
   
   String dhtSensorSpiff = getSerializedSpiff("/dht.json");
   
-  Serial.println("Dht SPIFF found");
+  LOG_PRINTLN("Dht SPIFF found");
   JsonDocument dhtDoc = getDeserializedJson(dhtSensorSpiff, 1024);
 //  deserializeJson(dhtDoc, dhtSensorSpiff);
 
@@ -1440,60 +1468,61 @@ bool setDhtValues() {
       || dhtDoc[i]["sensorName"].isNull()
     ) {        
       if (i == 0) {
-        Serial.println("Name check failed on first dht failed to set dht");    
+        LOG_PRINTLN("Name check failed on first dht failed to set dht");    
         return false;           
       }
-      Serial.println("Name check failed skipping dht this sensor");          
+      LOG_PRINTLN("Name check failed skipping dht this sensor");          
       continue;
     }
 
     if (readingInterval) {
       dhtSensor.interval[i] = readingInterval;  
     } else {
-      dhtSensor.interval[i] = 6000;
+      dhtSensor.interval[i] = DEFAULT_READING_INTERVAL;
     }
 
     
     strlcpy(dhtSensor.sensorName[i], dhtDoc[i]["sensorName"].as<const char*>(), sizeof(dhtSensor.sensorName[i]));  
-    Serial.print("dht sensor name ");
-    Serial.println(dhtSensor.sensorName[i]);      
+    LOG_PRINT("dht sensor name ");
+    LOG_PRINTLN(dhtSensor.sensorName[i]);      
 
     dhtSensor.pinNumber[i] = pinNumber;
-    Serial.printf("Dht pin is: %d\n", dhtSensor.pinNumber[i]);
+    LOG_PRINTF("Dht pin is: %d\n", dhtSensor.pinNumber[i]);
 
-    Serial.printf("Dht interval is: %lu\n", dhtSensor.interval[i]);
+    LOG_PRINTF("Dht interval is: %lu\n", dhtSensor.interval[i]);
 
     // Free any previous sensor object (e.g. after settings are re-saved) before creating a new one
     delete dhtSensors[i];
     dhtSensors[i] = new DHT(pinNumber, DHTTYPE);
     dhtSensors[i]->begin();
+    dhtSensor.failedReads[i] = 0;
 
     dhtSensor.sensorCount++;
     dhtSensor.activeSensor = true;
   }
-    Serial.printf("Total amount of dht sensor found: %d\n", dhtSensor.sensorCount);
+    LOG_PRINTF("Total amount of dht sensor found: %d\n", dhtSensor.sensorCount);
     
-    Serial.println("marking DHT as active");
+    LOG_PRINTLN("marking DHT as active");
     dhtSensor.valuesAreSet = true;
     
     return true;
 }
 
 String buildLdrReadingsSensorUpdateRequest(bool force = false) {
-  Serial.println("Building Ldr request");  
+  LOG_PRINTLN("Building Ldr request");  
   JsonDocument sensorUpdateRequest;
 
   unsigned long currentTime = millis();
   int jsonPositionTracker = 0;
   for (int i = 0; i < ldrData.sensorCount; ++i) {
-    Serial.printf("next reading due in %lu ms\n", msUntilDue(ldrData.lastSentAt[i], ldrData.interval[i], currentTime));
+    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(ldrData.lastSentAt[i], ldrData.interval[i], currentTime));
     if (isDue(ldrData.lastSentAt[i], ldrData.interval[i], currentTime) || force == true) {
       ldrData.currentReading[i] = analogRead(ldrData.pinNumber[i]);
-      Serial.println("LDR reading is: ");
-      Serial.print(ldrData.currentReading[i]);
+      LOG_PRINTLN("LDR reading is: ");
+      LOG_PRINT(ldrData.currentReading[i]);
       if (!isnan(ldrData.currentReading[i])) {
-        Serial.print("sensor name:");
-        Serial.println(ldrData.sensorName[i]);
+        LOG_PRINT("sensor name:");
+        LOG_PRINTLN(ldrData.sensorName[i]);
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorType"] = LDRNAME;
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorName"] = ldrData.sensorName[i];
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["analog"] = String(ldrData.currentReading[i]);
@@ -1506,58 +1535,83 @@ String buildLdrReadingsSensorUpdateRequest(bool force = false) {
   
   String jsonData;
   serializeJson(sensorUpdateRequest, jsonData);
-  Serial.print("LDR json data to send: ");
-  Serial.println(jsonData);    
+  LOG_PRINT("LDR json data to send: ");
+  LOG_PRINTLN(jsonData);    
 
   return jsonData;  
 }
 
+void resetDhtSensor(int i) {
+  LOG_PRINTF("Resetting DHT on pin %d after repeated failed reads\n", dhtSensor.pinNumber[i]);
+  delete dhtSensors[i];
+  // Hold the data line low then release it so the sensor drops out of a stuck state
+  pinMode(dhtSensor.pinNumber[i], OUTPUT);
+  digitalWrite(dhtSensor.pinNumber[i], LOW);
+  delay(50);
+  pinMode(dhtSensor.pinNumber[i], INPUT_PULLUP);
+  delay(1000);
+  dhtSensors[i] = new DHT(dhtSensor.pinNumber[i], DHTTYPE);
+  dhtSensors[i]->begin();
+  dhtSensor.failedReads[i] = 0;
+}
+
 String buildDhtReadingSensorUpdateRequest(bool force = false) {
-  Serial.println("Building dht request");  
+  LOG_PRINTLN("Building dht request");  
   JsonDocument sensorUpdateRequest;
   unsigned long currentTime = millis();
   int jsonPositionTracker = 0;
   for (int i = 0; i < dhtSensor.sensorCount; ++i) {
-    Serial.printf("next reading due in %lu ms\n", msUntilDue(dhtSensor.lastSentAt[i], dhtSensor.interval[i], currentTime));
+    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(dhtSensor.lastSentAt[i], dhtSensor.interval[i], currentTime));
     if (isDue(dhtSensor.lastSentAt[i], dhtSensor.interval[i], currentTime) || force == true) {
       dhtSensor.tempReading[i] = dhtSensors[i]->readTemperature();
       dhtSensor.humidReading[i] = dhtSensors[i]->readHumidity();
-      Serial.print("Temp is:");
-      Serial.print(dhtSensor.tempReading[i]);
-      Serial.println(" Celsius");
-      Serial.print("Humidity: ");
-      Serial.print(dhtSensor.humidReading[i]);
-      Serial.println("%");     
+      LOG_PRINT("Temp is:");
+      LOG_PRINT(dhtSensor.tempReading[i]);
+      LOG_PRINTLN(" Celsius");
+      LOG_PRINT("Humidity: ");
+      LOG_PRINT(dhtSensor.humidReading[i]);
+      LOG_PRINTLN("%");     
       if (!isnan(dhtSensor.tempReading[i]) && !isnan(dhtSensor.humidReading[i])) {
-        Serial.print("sensor name:");
-        Serial.println(dhtSensor.sensorName[i]);
+        LOG_PRINT("sensor name:");
+        LOG_PRINTLN(dhtSensor.sensorName[i]);
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorType"] = DHTNAME;
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorName"] = dhtSensor.sensorName[i];
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["temperature"] = String(dhtSensor.tempReading[i]);
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["humidity"] = String(dhtSensor.humidReading[i]);   
   
         dhtSensor.lastSentAt[i] = currentTime;
+        dhtSensor.failedReads[i] = 0;
         ++jsonPositionTracker;
+      } else {
+        ++dhtSensor.failedReads[i];
+        LOG_PRINTF("DHT read failed (%d in a row)\n", dhtSensor.failedReads[i]);
+        // Back off a few seconds rather than hammering the sensor every loop
+        dhtSensor.lastSentAt[i] = dhtSensor.interval[i] > DHT_RETRY_INTERVAL
+          ? currentTime - dhtSensor.interval[i] + DHT_RETRY_INTERVAL
+          : currentTime;
+        if (dhtSensor.failedReads[i] >= DHT_MAX_FAILED_READS) {
+          resetDhtSensor(i);
+        }
       }
     }
   }
   
   String jsonData;
   serializeJson(sensorUpdateRequest, jsonData);
-  Serial.print("Dht json data to send: ");
-  Serial.println(jsonData);    
+  LOG_PRINT("Dht json data to send: ");
+  LOG_PRINTLN(jsonData);    
 
   return jsonData;  
 }
 
 bool sendSensorUpdateRequest(const String& payload, const char* label) {
   if (payload == "null" || payload.length() == 0) {
-    Serial.printf("Aborting %s request, payload empty\n", label);
+    LOG_PRINTF("Aborting %s request, payload empty\n", label);
     return false;
   }
   String url = buildHomeAppUrl(HOME_APP_CURRENT_READING);
   String response = sendHomeAppHttpsRequest(url, payload, true);
-  Serial.printf("%s response: %s\n", label, response.c_str());
+  LOG_PRINTF("%s response: %s\n", label, response.c_str());
   return true;
 }
 
@@ -1570,24 +1624,24 @@ bool sendLdrUpdateRequest(bool force = false) {
 }
 
 String buildShtUpdateRequest(bool force = false) {
-  Serial.println("Building Sht request");  
+  LOG_PRINTLN("Building Sht request");  
   JsonDocument sensorUpdateRequest;
 
   unsigned long currentTime = millis();
   int jsonPositionTracker = 0;
   for (int i = 0; i < shtData.sensorCount; ++i) {
-    Serial.printf("next reading due in %lu ms\n", msUntilDue(shtData.lastSentAt[i], shtData.interval[i], currentTime));
+    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(shtData.lastSentAt[i], shtData.interval[i], currentTime));
     if (isDue(shtData.lastSentAt[i], shtData.interval[i], currentTime) || force == true) {
       shtData.tempReading[i] = sht31[i]->readTemperature();
       shtData.humidReading[i] = sht31[i]->readHumidity();
-      Serial.print("Sht Temperature readings is: ");
-      Serial.println(shtData.tempReading[i]);
-      Serial.print("Sht Humidity readings is: ");
-      Serial.println(shtData.humidReading[i]);
+      LOG_PRINT("Sht Temperature readings is: ");
+      LOG_PRINTLN(shtData.tempReading[i]);
+      LOG_PRINT("Sht Humidity readings is: ");
+      LOG_PRINTLN(shtData.humidReading[i]);
       
       if (!isnan(shtData.tempReading[i])) {
-        Serial.print("sensor name:");
-        Serial.println(shtData.sensorName[i]);
+        LOG_PRINT("sensor name:");
+        LOG_PRINTLN(shtData.sensorName[i]);
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorType"] = SHTNAME;
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorName"] = shtData.sensorName[i];
         sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["temperature"] = String(shtData.tempReading[i]);
@@ -1601,8 +1655,8 @@ String buildShtUpdateRequest(bool force = false) {
   
   String jsonData;
   serializeJson(sensorUpdateRequest, jsonData);
-  Serial.print("SHT json data to send: ");
-  Serial.println(jsonData);    
+  LOG_PRINT("SHT json data to send: ");
+  LOG_PRINTLN(jsonData);    
 
   return jsonData;  
 }
@@ -1617,9 +1671,9 @@ bool sendShtUpdateRequest(bool force = false) {
 
 //<------- Dallas Sensor Functions -------------->
 bool setDallasValues() {
-  Serial.println("Checking to see if dallas values are set");
+  LOG_PRINTLN("Checking to see if dallas values are set");
   if (!SPIFFS.exists("/dallas.json")) {
-    Serial.println("No dallas spiff found no longer setting dallas values");
+    LOG_PRINTLN("No dallas spiff found no longer setting dallas values");
     dallasTempData.settingsJsonExists = false;
     return false;
   }
@@ -1629,31 +1683,31 @@ bool setDallasValues() {
     return false;
   }
   
-  Serial.println("Deserialzing dallas json");
+  LOG_PRINTLN("Deserialzing dallas json");
   JsonDocument dallasDoc = getDeserializedJson(dallasSensorSpiff, 1256);
 
-  Serial.printf("Max dallas sensors allowed %d\n", MAX_DALLAS_SENSORS);
+  LOG_PRINTF("Max dallas sensors allowed %d\n", MAX_DALLAS_SENSORS);
   for (int i = 0; i < MAX_DALLAS_SENSORS; ++i) {
     if (dallasDoc[i]["sensorName"].isNull()) {     
       if (i == 0) {
-        Serial.println("Name check failed on first Dallas failed to set");    
+        LOG_PRINTLN("Name check failed on first Dallas failed to set");    
         return false;
       }
-      Serial.printf("Name check failed on %d Dallas sensor \n", i);
+      LOG_PRINTF("Name check failed on %d Dallas sensor \n", i);
       continue;
     }
 
     strlcpy(dallasTempData.sensorName[i], dallasDoc[i]["sensorName"].as<const char*>(), sizeof(dallasTempData.sensorName[i]));
-    Serial.printf("Dallas sensor name check %s", dallasTempData.sensorName[i]);
+    LOG_PRINTF("Dallas sensor name check %s", dallasTempData.sensorName[i]);
     int readingInterval = dallasDoc[i]["readingInterval"].as<int>();
-    dallasTempData.interval[i] = readingInterval ? readingInterval : 6000;
-    Serial.printf("bus temp temperature send interval: %lu\n", dallasTempData.interval[i]);
+    dallasTempData.interval[i] = readingInterval ? readingInterval : DEFAULT_READING_INTERVAL;
+    LOG_PRINTF("bus temp temperature send interval: %lu\n", dallasTempData.interval[i]);
   }
 
   int dallasSensorPinNumber = dallasDoc[0]["pinNumber"].as<int>();
   dallasTempData.pinNumber = dallasSensorPinNumber;
 
-  Serial.printf("Dallas temp pin number is %d\n", dallasTempData.pinNumber);
+  LOG_PRINTF("Dallas temp pin number is %d\n", dallasTempData.pinNumber);
 
   dallasTempData.valuesAreSet = true;  
   
@@ -1661,42 +1715,42 @@ bool setDallasValues() {
 }
 
 bool findDallasSensor() {
-  Serial.print("pin ");
-  Serial.println(dallasTempData.pinNumber);
+  LOG_PRINT("pin ");
+  LOG_PRINTLN(dallasTempData.pinNumber);
   if (searchPinForOneWire(dallasTempData.pinNumber)) {
-    Serial.println("Dallas sensor found");
+    LOG_PRINTLN("Dallas sensor found");
     return true;
   }
-  Serial.println("Dallas sensor not found");
+  LOG_PRINTLN("Dallas sensor not found");
   return false;
 }
 
 uint8_t searchPinForOneWire(int pin) {
-  Serial.println("finding dallas sensor...");
+  LOG_PRINTLN("finding dallas sensor...");
   OneWire ow(pin);
 
   uint8_t address[8];
   uint8_t count = 0;
 
   if (ow.search(address)) {
-    Serial.print("\nuint8_t pin");
-    Serial.print(pin, DEC);
-    Serial.println("[][8] = {");
+    LOG_PRINT("\nuint8_t pin");
+    LOG_PRINT(pin, DEC);
+    LOG_PRINTLN("[][8] = {");
     do {
       count++;
-      Serial.println("  {");
+      LOG_PRINTLN("  {");
       for (uint8_t i = 0; i < 8; i++){
-        Serial.print("0x");
-        if (address[i] < 0x10) Serial.print("0");
-        Serial.print(address[i], HEX);
-        if (i < 7) Serial.print(", ");
+        LOG_PRINT("0x");
+        if (address[i] < 0x10) LOG_PRINT("0");
+        LOG_PRINT(address[i], HEX);
+        if (i < 7) LOG_PRINT(", ");
       }
-      Serial.println("  },");
+      LOG_PRINTLN("  },");
     } while (ow.search(address));
-    Serial.println("};");
-    Serial.print("Number devices found: ");
+    LOG_PRINTLN("};");
+    LOG_PRINT("Number devices found: ");
     dallasTempData.sensorCount = count;
-    Serial.println(count);
+    LOG_PRINTLN(count);
     oneWire.begin(pin);
 
     return true;
@@ -1706,10 +1760,10 @@ uint8_t searchPinForOneWire(int pin) {
 }
 
 String buildDallasReadingSensorUpdateRequest(bool force = false) {
-  Serial.println("Building Dallas request");
+  LOG_PRINTLN("Building Dallas request");
   JsonDocument sensorUpdateRequest;
   unsigned long currentTime = millis();
-  Serial.printf("current time: %lu\n", currentTime);
+  LOG_PRINTF("current time: %lu\n", currentTime);
   int jsonArrayIndex = 0;
 
   for (int i = 0; i < dallasTempData.sensorCount; ++i) {
@@ -1720,22 +1774,22 @@ String buildDallasReadingSensorUpdateRequest(bool force = false) {
   }
   
   for (int i = 0; i < dallasTempData.sensorCount; ++i) {
-    Serial.printf("next reading due in %lu ms\n", msUntilDue(dallasTempData.lastSentAt[i], dallasTempData.interval[i], currentTime));
+    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(dallasTempData.lastSentAt[i], dallasTempData.interval[i], currentTime));
     if (isDue(dallasTempData.lastSentAt[i], dallasTempData.interval[i], currentTime) || force == true) {
       float tempReading = sensors.getTempCByIndex(i);
-      Serial.print("Temp number:");
-      Serial.print(i);
-      Serial.print(" Tempreture is:");
-      Serial.println(tempReading); 
+      LOG_PRINT("Temp number:");
+      LOG_PRINT(i);
+      LOG_PRINT(" Tempreture is:");
+      LOG_PRINTLN(tempReading); 
       dallasTempData.tempReading[i] = tempReading; 
       if (dallasTempData.tempReading[i] != DEVICE_DISCONNECTED_C && !isnan(dallasTempData.tempReading[i])) {
-        Serial.print("sensor name:");
-        Serial.println(dallasTempData.sensorName[i]);
+        LOG_PRINT("sensor name:");
+        LOG_PRINTLN(dallasTempData.sensorName[i]);
         sensorUpdateRequest["sensorData"][jsonArrayIndex]["sensorType"] = DALLASNNAME;
         sensorUpdateRequest["sensorData"][jsonArrayIndex]["sensorName"] = dallasTempData.sensorName[i];
         sensorUpdateRequest["sensorData"][jsonArrayIndex]["currentReadings"]["temperature"] = String(dallasTempData.tempReading[i]);
-        Serial.print("temp reading:");
-        Serial.println(String(dallasTempData.tempReading[i]));
+        LOG_PRINT("temp reading:");
+        LOG_PRINTLN(String(dallasTempData.tempReading[i]));
 
         dallasTempData.lastSentAt[i] = currentTime;
         ++jsonArrayIndex;
@@ -1744,8 +1798,8 @@ String buildDallasReadingSensorUpdateRequest(bool force = false) {
   }
   String jsonData;
   serializeJson(sensorUpdateRequest, jsonData);
-  Serial.print("Dallas json data to send: ");
-  Serial.println(jsonData);
+  LOG_PRINT("Dallas json data to send: ");
+  LOG_PRINTLN(jsonData);
 
   return jsonData;
 }
@@ -1757,23 +1811,23 @@ bool sendDallasUpdateRequest(bool force = false) {
 
 //RelayFunctions
 String buildRelaySensorUpdateRequest(bool force = false) {
-  Serial.println("Building Relay request");
+  LOG_PRINTLN("Building Relay request");
   JsonDocument sensorUpdateRequest;
 
   unsigned long currentTime = millis();
-  Serial.printf("current time: %lu\n", currentTime);
+  LOG_PRINTF("current time: %lu\n", currentTime);
   int jsonArrayIndex = 0;
 
   for (int i = 0; i < relayData.sensorCount; ++i) {
-    Serial.printf("next reading due in %lu ms\n", msUntilDue(relayData.lastSentAt[i], relayData.interval[i], currentTime));
+    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(relayData.lastSentAt[i], relayData.interval[i], currentTime));
     if (isDue(relayData.lastSentAt[i], relayData.interval[i], currentTime) || force == true) {      
-      Serial.print("sensor name:");
-      Serial.println(relayData.sensorName[i]);
+      LOG_PRINT("sensor name:");
+      LOG_PRINTLN(relayData.sensorName[i]);
       sensorUpdateRequest["sensorData"][jsonArrayIndex]["sensorType"] = RELAYNAME;
       sensorUpdateRequest["sensorData"][jsonArrayIndex]["sensorName"] = relayData.sensorName[i];
       sensorUpdateRequest["sensorData"][jsonArrayIndex]["currentReadings"]["relay"] = relayData.currentReading[i];
-      Serial.print("relay reading:");
-      Serial.println(relayData.currentReading[i]);
+      LOG_PRINT("relay reading:");
+      LOG_PRINTLN(relayData.currentReading[i]);
 
       relayData.lastSentAt[i] = currentTime;
       ++jsonArrayIndex;       
@@ -1782,8 +1836,8 @@ String buildRelaySensorUpdateRequest(bool force = false) {
 
   String jsonData;
   serializeJson(sensorUpdateRequest, jsonData);
-  Serial.print("Relay json data to send: ");
-  Serial.println(jsonData);
+  LOG_PRINT("Relay json data to send: ");
+  LOG_PRINTLN(jsonData);
 
   return jsonData;
 }
@@ -1857,7 +1911,7 @@ void handleDeleteSensor() {
       *s.valuesAreSet = false;
       *s.activeSensor = false;
       *s.sensorCount = 0;
-      Serial.printf("Deleted sensor: %s\n", sensorType);
+      LOG_PRINTF("Deleted sensor: %s\n", sensorType);
       server.send(200, "application/json", "{\"status\":\"ok\"}");
       return;
     }
@@ -1873,19 +1927,19 @@ void sendAllSensorData() {
 
 // Common Functions
 JsonDocument getDeserializedJson(String serializedJson, int jsonBuffSize) {
-  Serial.println("serialized json to deserialize: ");
-  Serial.println(serializedJson);
-  Serial.println("Deseriazing Json");
+  LOG_PRINTLN("serialized json to deserialize: ");
+  LOG_PRINTLN(serializedJson);
+  LOG_PRINTLN("Deseriazing Json");
   //const char* jsonData[jsonBuffSize];
   //strcpy(jsonData, serializedJson.c_str());
 
   JsonDocument deserializedJson;
   DeserializationError error = deserializeJson(deserializedJson, serializedJson);
   if (error) {
-    Serial.println("deserialization error");
-    Serial.println(error.c_str());
+    LOG_PRINTLN("deserialization error");
+    LOG_PRINTLN(error.c_str());
   }
-//  Serial.println("deserialization success");
+//  LOG_PRINTLN("deserialization success");
   
   return deserializedJson;
 }
@@ -1893,11 +1947,11 @@ JsonDocument getDeserializedJson(String serializedJson, int jsonBuffSize) {
 //<---------- SPIFF MEthods ------------------>
 String getSerializedSpiff(String spiff) {
   if (!SPIFFS.exists(spiff)) {
-    Serial.printf("No spiff exists for %s\n", spiff.c_str());
+    LOG_PRINTF("No spiff exists for %s\n", spiff.c_str());
     return "";
   }
-  Serial.print("accessing spiff: ");
-  Serial.println(spiff);
+  LOG_PRINT("accessing spiff: ");
+  LOG_PRINTLN(spiff);
   File deviceFile = SPIFFS.open(spiff, "r");
   String deviceJson;
 
@@ -1905,9 +1959,9 @@ String getSerializedSpiff(String spiff) {
     deviceJson += char(deviceFile.read());
   }
   deviceFile.close();
-  Serial.println("Spiff closed successfully");
-  Serial.println("whole json string from spiff:");
-  Serial.println(deviceJson); //@DEBUG
+  LOG_PRINTLN("Spiff closed successfully");
+  LOG_PRINTLN("whole json string from spiff:");
+  LOG_PRINTLN(deviceJson); //@DEBUG
 
   return deviceJson;
 }
@@ -1928,10 +1982,10 @@ void checkSensorSPIFFSExist() {
 //<---------- END OF SPIFF MEthods ------------------>
 
 void handleSwitchSensor() {
-  Serial.println("Handling SWITCH");
+  LOG_PRINTLN("Handling SWITCH");
   String sensorSwitchRequest = server.arg("plain");
 
-  Serial.println("Deserialzing Request");
+  LOG_PRINTLN("Deserialzing Request");
   JsonDocument sensorSwitchJson = getDeserializedJson(sensorSwitchRequest, 512);
 
   if (sensorSwitchJson["sensorName"].isNull() || sensorSwitchJson["pinNumber"].isNull()) {
@@ -1945,28 +1999,28 @@ void handleSwitchSensor() {
   bool passed = false;
   for(int i = 0; i < MAX_RELAYS; ++i) {
     if (relayData.pinNumber[i] == pinNumber && relayData.sensorName[i] == sensorSwitchJson["sensorName"]) {
-      Serial.println("Sensor and pin matched marking as passed");
+      LOG_PRINTLN("Sensor and pin matched marking as passed");
       passed = true;
       relayData.currentReading[i] = requestedReading;
     }          
   }
   if (passed == false) {
-    Serial.println("FAILED to find correct pin for sensor name");
+    LOG_PRINTLN("FAILED to find correct pin for sensor name");
     server.send(404, "application/json", "{\"status\":\"no relay configured with that name and pin\"}");
     return;
   }
 
-  Serial.print("Sensor Name: ");
-  Serial.println(sensorSwitchJson["sensorName"].as<String>());
-  Serial.print("pinNumber: ");
-  Serial.println(pinNumber);
-  Serial.print("requested reading: ");
-  Serial.println(requestedReading);
+  LOG_PRINT("Sensor Name: ");
+  LOG_PRINTLN(sensorSwitchJson["sensorName"].as<String>());
+  LOG_PRINT("pinNumber: ");
+  LOG_PRINTLN(pinNumber);
+  LOG_PRINT("requested reading: ");
+  LOG_PRINTLN(requestedReading);
   if (requestedReading == 0) {
-    Serial.println("Going Low");
+    LOG_PRINTLN("Going Low");
     digitalWrite(pinNumber, LOW);        
   } else {
-    Serial.println("Going High");
+    LOG_PRINTLN("Going High");
     digitalWrite(pinNumber, HIGH);  
   }    
   
@@ -1974,15 +2028,15 @@ void handleSwitchSensor() {
 }
 
 void setup() {
-  Serial.begin(DEVICE_SERIAL);
-  Serial.println("Searial started");
+  LOG_BEGIN(DEVICE_SERIAL);
+  LOG_PRINTLN("Searial started");
 
-  Serial.println("SPIFFS starting...");
+  LOG_PRINTLN("SPIFFS starting...");
   if (!SPIFFS.begin()) {
-    Serial.println("SPIFFS failed to start");
+    LOG_PRINTLN("SPIFFS failed to start");
     ESP.restart();
   }
-  Serial.println("...SPIFFS started");
+  LOG_PRINTLN("...SPIFFS started");
 
   if (DEVICE_SERIAL != 115200) {
     for (int i = 0; i < DEVICE_LED_PIN_SANCTIONED; i++) {
@@ -1995,31 +2049,32 @@ void setup() {
   }
   
  
-  Serial.print("Starting web servers...");
+  LOG_PRINT("Starting web servers...");
   server.on("/", HTTP_GET, handleRoot);
   server.on("/settings", HTTP_POST, handleSettingsUpdate);
 
   server.on("/switch", HTTP_POST, handleSwitchSensor);
-  server.on("/ping", HTTP_GET, sendAllSensorData);
-  
-  server.on("/reset-device", HTTP_GET, resetDevice);
-  server.on("/restart-device", HTTP_GET, restartDevice);
+  // The server sends these as POST; the AP config page uses GET, so accept both
+  server.on("/ping", HTTP_ANY, sendAllSensorData);
+
+  server.on("/reset-device", HTTP_ANY, resetDevice);
+  server.on("/restart-device", HTTP_ANY, restartDevice);
   server.on("/delete-sensor", HTTP_POST, handleDeleteSensor);
   server.begin();
-  Serial.println("Servers Begun");
+  LOG_PRINTLN("Servers Begun");
 
   delay(2000);
-  Serial.println("Begining device setup");
+  LOG_PRINTLN("Begining device setup");
   
   if (setupNetworkConnection()) {
-    Serial.print("Getting external IP... ");
+    LOG_PRINT("Getting external IP... ");
     getExternalIP();
     deviceLoggedIn = deviceLogin();  
   }
   
   checkSensorSPIFFSExist();
   
-  Serial.println("End of Setup");
+  LOG_PRINTLN("End of Setup");
 }
 
 
@@ -2035,7 +2090,7 @@ void loop() {
         lastIpUpdateAt = millis();
       }
     } else {
-      Serial.println("Device not loged in attempting to refresh token");
+      LOG_PRINTLN("Device not loged in attempting to refresh token");
       deviceLoggedIn = deviceLogin();
       if (deviceLoggedIn == false && deviceRegistered == false) {
         registerDevice();
@@ -2055,7 +2110,7 @@ void loop() {
       bool sensorActive = findDallasSensor();
       if (sensorActive == true) {
         dallasTempData.activeSensor = true;
-        Serial.println("Starting Dallas sensor");
+        LOG_PRINTLN("Starting Dallas sensor");
         sensors.begin(); 
       }
     } 
@@ -2063,18 +2118,18 @@ void loop() {
   if (dhtSensor.settingsJsonExists == true && dhtSensor.valuesAreSet == false) {
     setDhtValues();
     if (dhtSensor.valuesAreSet == true) {
-      Serial.println("Starting Dht");
+      LOG_PRINTLN("Starting Dht");
       dhtSensor.activeSensor = true;
     }     
   }
   if (relayData.settingsJsonExists == true && relayData.valuesAreSet == false) {
     setRelayValues();
-    Serial.println("Starting Relay");
+    LOG_PRINTLN("Starting Relay");
     relayData.activeSensor = true;
   }
   if (ldrData.settingsJsonExists == true && ldrData.valuesAreSet == false) {
     setLdrValues();
-    Serial.println("Starting LDRS");
+    LOG_PRINTLN("Starting LDRS");
     ldrData.activeSensor = true;
   } 
 
@@ -2088,7 +2143,7 @@ void loop() {
     if (shtSetSuccess == false) {
       shtData.valuesAreSet = false;
     }
-    Serial.println("Starting SHT");
+    LOG_PRINTLN("Starting SHT");
     shtData.activeSensor = true;
   }
 }

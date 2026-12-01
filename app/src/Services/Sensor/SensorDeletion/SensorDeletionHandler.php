@@ -36,7 +36,9 @@ readonly class SensorDeletionHandler
                 $sensorTypeID,
             );
             if (!empty($sameSensorsOnDevice) && $triggerESPUpdate === true) {
-                $this->sensorUpdateEventHandler->handleSensorUpdateEvent($sensor);
+                // Use a remaining sensor: the deleted one no longer has an ID, and the
+                // update re-sends every sensor of this type on the device
+                $this->sensorUpdateEventHandler->handleSensorUpdateEvent($sameSensorsOnDevice[0]);
             }
             elseif (empty($sameSensorsOnDevice) && $triggerESPUpdate === true) {
                 $this->sensorDeletionEventHandler->handleSensorDeletionEvent($sensorType, $deviceID);
