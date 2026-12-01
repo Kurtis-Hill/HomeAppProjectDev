@@ -49,6 +49,17 @@
 //#define DEVICE_SERIAL MICRO_ESP_SERIAL
 #define DEVICE_SERIAL NODE_MCU_SERIAL
 
+// Over-the-air updates: NodeMCU builds only. ESP-01s (1 MB flash) don't have room
+// for two copies of the sketch, so OTA is left out of their builds entirely
+#if DEVICE_SERIAL == NODE_MCU_SERIAL
+  #define OTA_ENABLED 1
+  #include <ArduinoOTA.h>
+  #define OTA_HOSTNAME "homeapp-fish-tank" // how the device appears under Tools > Port
+  #define OTA_PASSWORD "homeapp123321"          // asked for on every upload
+#else
+  #define OTA_ENABLED 0
+#endif
+
 
 //Web bits
 // Test
@@ -71,7 +82,9 @@ const char fingerprint[] PROGMEM = "60ee151bee994d6ca826a69abce1e724173721ca";
 
 char ipAddress[16];
 char publicIpAddress[16] = "";
-int publicIpAddressRequestAttempts = 0;
+// Keep retrying the public IP lookup, but only every few minutes
+#define PUBLIC_IP_RETRY_INTERVAL 300000UL
+unsigned long lastPublicIpAttemptAt = 0;
 char token[512];
 char refreshToken[512];
 bool deviceRegistered = false;
@@ -143,18 +156,27 @@ DhtSensor dhtSensor;
 #define DALLASNNAME "Dallas"
 #define MAX_DALLAS_SENSORS 3
 
-OneWire oneWire(0);
+// No pin until the Dallas settings are loaded, so it doesn't claim GPIO0 (the WiFi LED)
+OneWire oneWire;
 DallasTemperature sensors(&oneWire);
+
+// Remembers which physical sensor (by its built-in address) belongs to which name,
+// so names don't swap if the order on the wire changes
+#define DALLAS_MAP_PATH "/dallas_map.json"
 
 //Dallas Bus Temperature
 struct DallasTempData {
   char sensorName[MAX_DALLAS_SENSORS][SENSOR_NAME_MAX_LENGTH];
-//  char sensorName;
+  DeviceAddress address[MAX_DALLAS_SENSORS];
+  bool hasAddress[MAX_DALLAS_SENSORS];
   float tempReading[MAX_DALLAS_SENSORS];
   unsigned long lastSentAt[MAX_DALLAS_SENSORS];
   unsigned long interval[MAX_DALLAS_SENSORS];
-  int sensorCount = 0;
-  int pinNumber;
+  int nameCount = 0;   // names in the settings
+  int sensorCount = 0; // names matched to a sensor on the wire
+  int pinNumber = -1;
+  bool conversionPending = false;
+  unsigned long conversionStartedAt = 0;
   bool activeSensor = false;
   bool valuesAreSet = false;
   bool settingsJsonExists = false;
@@ -168,7 +190,7 @@ struct RelayData {
   char sensorName[MAX_RELAYS][SENSOR_NAME_MAX_LENGTH];
 //  char*[MAX_RELAYS] sensorName;
   bool currentReading[MAX_RELAYS];
-  int pinNumber[MAX_RELAYS];
+  int pinNumber[MAX_RELAYS] = {-1, -1, -1, -1, -1, -1, -1, -1};
   unsigned long lastSentAt[MAX_RELAYS];
   unsigned long interval[MAX_RELAYS];
   int sensorCount = 0;
@@ -177,6 +199,9 @@ struct RelayData {
   bool settingsJsonExists = false;
 };
 RelayData relayData;
+
+// Last on/off state of each relay, by name, so it survives a restart
+#define RELAY_STATE_PATH "/relay_state.json"
 
 #define LDRNAME "Ldr"
 #define MAX_LDRS 1
@@ -216,6 +241,38 @@ ShtData shtData;
 // How long to wait before retrying setup of a sensor that wasn't found
 #define SENSOR_SETUP_RETRY_INTERVAL 30000UL
 unsigned long shtLastSetupAttempt = 0;
+unsigned long dallasLastSetupAttempt = 0;
+unsigned long dhtLastSetupAttempt = 0;
+unsigned long relayLastSetupAttempt = 0;
+unsigned long ldrLastSetupAttempt = 0;
+
+// Pause between login/register attempts so a down server isn't hammered every loop
+#define LOGIN_RETRY_INTERVAL 30000UL
+unsigned long lastLoginAttemptAt = 0;
+
+// Free memory check: restart before memory gets too low for HTTPS to work
+#define HEAP_CHECK_INTERVAL 60000UL
+#define LOW_HEAP_THRESHOLD 8192
+unsigned long lastHeapCheckAt = 0;
+
+bool pinUsedBySensor(int pin) {
+  if (dallasTempData.pinNumber == pin) return true;
+  for (int i = 0; i < dhtSensor.sensorCount; ++i) {
+    if (dhtSensor.pinNumber[i] == pin) return true;
+  }
+  for (int i = 0; i < MAX_RELAYS; ++i) {
+    if (relayData.pinNumber[i] == pin) return true;
+  }
+  return false;
+}
+
+// The WiFi LED shares GPIO0; leave the pin alone if a sensor is wired to it
+void setWifiLed(int state) {
+  if (pinUsedBySensor(WIFI_OFF_LED_PIN)) {
+    return;
+  }
+  digitalWrite(WIFI_OFF_LED_PIN, state);
+}
 
 const char* deviceSpiffs[] = {"dallas", "dht", "relay", "ldr", "sht"};
 
@@ -239,7 +296,7 @@ const char webpage[] PROGMEM = R"=====(
         <div class="bubble x9"></div>
         <div class="bubble x10"></div>
     </div>
-    <form>
+    <form onsubmit="saveWifiSettings(); return false;">
       <div class="Form-style">
         <h3>Enter Your Wifi Credentials Remeber To Use a 2.4GHZ Signal</h3>
         <a style="font-size:0.65em;" href=""id="help">Help</a>
@@ -249,134 +306,21 @@ const char webpage[] PROGMEM = R"=====(
         <br>
         <input type="text" value="" id="ssid" placeholder= "Enter Network SSID"/>
       </div>
-        <div class="Form-style">
-          <label for="password">Password</label>
-          <br>
-          <input value="" type="password" id="password" placeholder="Enter Network Password"/>
-        </div>
-        <div class="Form-style" style="display: none">
-          <h3>Enter Device Information</h3>
-          <label for="groupName">Device Name</label>
-          <br>
-          <input value="" type="text" id="deviceName" placeholder="Enter Your Account GroupName"/>
-        </div>
-
-        <div class="Form-style" style="display: none">
-          <label for="sensorName">Device Password</label>
-          <br>
-            <input value="" type="password" id="deviceSecret" placeholder="Enter The Secret Given To You By The App"/>
-        </div>
+      <div class="Form-style">
+        <label for="password">Password</label>
         <br>
-        <div class="Form-style" style="display: none">
-          <h2>Enter Sensor Information</h2>
-          <label class="heading">Temperature and Humidity Sensor</label>
-          <br>
-          <input type="radio" class="checkmark" name="tempHumidRadio" value="Yes" onchange="hiddenDisplay('tempDisplay')">Yes<br></input>
-          <input type="radio" class="checkmark" name="tempHumidRadio" value="No" onchange="hiddenDisplay('tempDisplay')" checked>No<br></input>
-        </div>
-        <div class="Form-style" id="tempDisplay" style="display: none;">
-          <input value="" type="number"  id="dhtSensorInterval" placeholder="Enter The interval for the reading to be taken in seconds"/>
-          <br><br>
-          <input value="" type="text" id="dhtSensor" placeholder="Enter The Name of the Sensor"/>
-          <br>
-        </div>
-
-
-        <div class="Form-style" style="display: none">
-          <label class="heading">Temperature Bus Sensor</label>
-          <br>
-            <input type="radio" class="checkmark" name="busTempRadio" value="Yes" onchange="hiddenDisplay('other')">Yes</input><br>
-            <input type="radio" class="checkmark" name="busTempRadio" value="No" onchange="hiddenDisplay('other')" checked>No</input>
-        </div>
-        <div class="Form-style" id="other" style="display: none;">
-          <input value="" type="number"  id="busTempPinNumber" placeholder="Enter The Pin number for the sensor"/>
-          <br><br>
-          <input value="" type="number"  id="busTempInterval" placeholder="Enter The interval for the reading to be taken in seconds"/>
-          <br><br>
-          <input value="" type="text"  id="busTemp1" placeholder="Enter The First Sensor Name"/>
-          <br><br>
-          <input value="" type="text"  id="busTemp2" placeholder="Enter The Second Sensor Name"/>
-          <br><br>
-          <input value="" type="text" id="busTemp3" placeholder="Enter The Third Sensor Name"/>
-          <br><br>
-          <input value="" type="text"  id="busTemp4" placeholder="Enter The Fourth Sensor Name"/>
-          <br><br>
-          <input value="" type="text"  id="busTemp5" placeholder="Enter The Fith Sensor Name"/>
-          <br><br>
-          <input value="" type="text"  id="busTemp6" placeholder="Enter The Sixth Second Name"/>
-          <br><br>
-          <input value="" type="text"  id="busTemp7" placeholder="Enter The Seventh Sensor Name"/>
-          <br><br>
-          <input value="" type="text"  id="busTemp8" placeholder="Enter The Eith Sensor Name"/>
-          <br><br>
-        </div>
-
-        <div class="Form-style" style="display: none">
-          <label for="Analog">Analog Sensor</label>
-          <br>
-            <input type="radio" class="checkmark" name="AnalogCheck" value="Yes" onchange="hiddenDisplay('Analog')">Yes<br>
-            <input type="radio" class="checkmark" name="AnalogCheck" value="No" checked onchange="hiddenDisplay('Analog')">No<br>
-        </div>
-        <div class="Form-style" id="Analog" style="display: none;">
-          <label for="AnalogSensorNames" class="heading">Analog Sensors Names</label>
-          <br>
-          <input value="" type="number"  id="analogPinNumber" placeholder="Enter The Pin number for the analog"/>
-          <br><br>
-          <input value="" type="number"  id="analogInterval" placeholder="Enter The interval for the reading to be taken in seconds"/>
-          <br><br>
-          <input value="" type="text" id="AnalogName1" placeholder="Enter The First Sensor Name"/>
-          <br><br>
-          <input value="" type="text" id="AnalogName2" placeholder="Enter The Second Sensor Name"/>
-          <br><br>
-          <input value="" type="text" id="AnalogName3" placeholder="Enter The Third Sensor Name"/>
-          <br><br>
-          <input value="" type="text" id="AnalogName4" placeholder="Enter The Forth Sensor Name"/>
-          <br><br>
-        </div>
-
-        <div class="Form-style" style="display: none">
-            <label for="Relay">Relay Sensor</label>
-            <br>
-              <input type="radio" class="checkmark" name="AnalogCheck" value="Yes" onchange="hiddenDisplay('Relay')">Yes<br>
-              <input type="radio" class="checkmark" name="AnalogCheck" value="No" checked onchange="hiddenDisplay('Relay')">No<br>
-        </div>
-        <div class="Form-style" id="Relay" style="display: none;">
-            <label for="RelaySensorNames" class="heading">Relay Sensors Names</label>
-            <br>
-            <input value="" type="text" id="RelayName1" placeholder="Enter The First Sensor Name"/>
-            <input value="" type="number"  id="RelayName1PinNumber" placeholder="Enter The Pin number for the sensor"/>
-            <br><br>
-            <input value="" type="text" id="RelayName2" placeholder="Enter The Second Sensor Name"/>
-            <input value="" type="number"  id="RelayName2PinNumber" placeholder="Enter The Pin number for the sensor"/>
-            <br><br>
-            <input value="" type="text" id="RelayName3" placeholder="Enter The Third Sensor Name"/>
-            <input value="" type="number"  id="RelayName3PinNumber" placeholder="Enter The Pin number for the sensor"/>
-            <br><br>
-            <input value="" type="text" id="RelayName4" placeholder="Enter The Forth Sensor Name"/>
-            <input value="" type="number"  id="RelayName4PinNumber" placeholder="Enter The Pin number for the sensor"/>
-            <br><br>
-        </div>
-
-        <div class="button-holder">
-          <button class="button" onclick="saveDataToSpiff()"> Save </button>
-       </div>
+        <input value="" type="password" id="password" placeholder="Enter Network Password"/>
+      </div>
+      <div class="button-holder">
+        <button class="button" type="submit"> Save </button>
+      </div>
     </form>
     <div class="button-holder">
       <button class="button-reset" type="button" onclick="resetDeviceSettings()"> Reset Device </button>
     </div>
     <h4 class="h4">Created by Kurtis Hill</h4>
   </body>
-  <script name="config" src="config"></script>
   <script>
-    function hiddenDisplay(name) {
-        var displayItem = document.getElementById(name);
-        if (displayItem.style.display === "none") {
-          displayItem.style.display = "block";
-        } else {
-          displayItem.style.display = "none";
-        }
-    }
-
     function resetDeviceSettings() {
       if (!confirm("This will delete all saved WiFi and sensor settings and restart the device. Continue?")) {
         return;
@@ -387,121 +331,23 @@ const char webpage[] PROGMEM = R"=====(
       alert("Device is resetting. Reconnect to its WiFi network to set it up again.");
     }
 
-    function saveDataToSpiff() {
-      console.log("save button was clicked");
-        //Vital Info
+    function saveWifiSettings() {
       var ssid = document.getElementById("ssid").value;
       var password = document.getElementById("password").value;
-      var deviceName = document.getElementById("deviceName").value;
-      var deviceSecret = document.getElementById("deviceSecret").value;
-      var jsonData = {};
-
-      if (ssid) {
-        jsonData.wifi = {'ssid': ssid, 'password': password};
-      }
-      var sensorData = {};
-      function buildBusSensorObject(sensorCount, sensorNames, pinNumber, readingInterval) {
-        return {
-          'sensorCount': sensorCount,
-          'sensorNames': sensorNames,
-          'pinNumber': pinNumber,
-          'readingInterval': readingInterval
-        };
-      }
-
-      function buildRegularSensorObject(sensorName, readingInterval) {
-        return {
-          'sensorName': sensorName,
-          'readingInterval': readingInterval
-        };
-      }
-
-      var busTempPinNumber = parseInt(document.getElementById("busTempPinNumber").value);
-
-      if (busTempPinNumber) {
-          var busTemp1 =  document.getElementById("busTemp1").value;
-          var busTemp2 =  document.getElementById("busTemp2").value;
-          var busTemp3 =  document.getElementById("busTemp3").value;
-          var busTemp4 =  document.getElementById("busTemp4").value;
-          var busTemp5 =  document.getElementById("busTemp5").value;
-          var busTemp6 =  document.getElementById("busTemp6").value;
-          var busTemp7 =  document.getElementById("busTemp7").value;
-          var busTemp8 =  document.getElementById("busTemp8").value;
-
-          var busTempNames = [busTemp1, busTemp2, busTemp3, busTemp4, busTemp5, busTemp6, busTemp7, busTemp8];
-          var busTempNameArray = busTempNames.filter(Boolean);
-          var busTempCount = busTempNameArray.length;
-
-          var busTempInterval = document.getElementById("busTempInterval").value ? parseInt(document.getElementById("busTempInterval").value) : 60;
-          busTempInterval = busTempInterval * 1000;
-
-          sensorData.dallas = buildBusSensorObject(busTempCount, busTempNameArray, busTempPinNumber, busTempInterval);
-      }
-
-      var analogPinNumber = parseInt(document.getElementById("analogPinNumber").value);
-      if (analogPinNumber) {
-        var analogName1 =  document.getElementById("AnalogName1").value;
-        var analogName2 =  document.getElementById("AnalogName2").value;
-        var analogName3 =  document.getElementById("AnalogName3").value;
-        var analogName4 =  document.getElementById("AnalogName4").value;
-        var analogNames = [analogName1, analogName2, analogName3, analogName4];
-
-        var analogNamesArray = analogNames.filter(Boolean);
-        var analogCount = analogNamesArray.length;
-
-        var analogInterval = document.getElementById("analogInterval").value ? parseInt(document.getElementById("analogInterval").value) : 60;
-        analogInterval = analogInterval * 1000;
-
-        sensorData.soil = buildBusSensorObject(analogCount, analogNamesArray, analogPinNumber, analogInterval);
-      }
-
-      var dhtSensor = document.getElementById("dhtSensor").value;
-      if (dhtSensor) {
-        var dhtSensorInterval = document.getElementById("dhtSensorInterval").value ? parseInt(document.getElementById("dhtSensorInterval").value) : 60;
-        dhtSensorInterval = dhtSensorInterval * 1000;
-        sensorData.dht = buildRegularSensorObject(dhtSensor, dhtSensorInterval);
-      }
-
-      var relaySensorPinNumber1 = parseInt(document.getElementById("RelayName1PinNumber").value);
-      if (relaySensorPinNumber1) {
-        var relaySensorName1 = document.getElementById("RelayName1").value;
-        var relaySensorName2 = document.getElementById("RelayName2").value;
-        var relaySensorName3 = document.getElementById("RelayName3").value;
-        var relaySensorName4 = document.getElementById("RelayName4").value;
-        var relaySensorNames = [relaySensorName1, relaySensorName2, relaySensorName3, relaySensorName4];
-
-        var relaySensorPinNumber2 = parseInt(document.getElementById("RelayName2PinNumber").value);
-        var relaySensorPinNumber3 = parseInt(document.getElementById("RelayName3PinNumber").value);
-        var relaySensorPinNumber4 = parseInt(document.getElementById("RelayName4PinNumber").value);
-        var relaySensorPinNumbers = [relaySensorPinNumber1, relaySensorPinNumber2, relaySensorPinNumber3, relaySensorPinNumber4];
-
-        var relaySensorNamesArray = relaySensorNames.filter(Boolean);
-        var relaySensorPinNumbersArray = relaySensorPinNumbers.filter(Boolean);
-        var relayCount = relaySensorNamesArray.length;
-
-        sensorData.relay = [];
-        for (var i = 0; i < relayCount; i++) {
-          sensorData.relay.push(buildRegularSensorObject(relaySensorNamesArray[i], relaySensorPinNumbersArray[i]));
-        }
-      }
-
-      if (sensorData.soil || sensorData.dallas || sensorData.dht || sensorData.relay) {
-        jsonData.sensorData = sensorData;
+      if (!ssid) {
+        alert("Please enter the network name");
+        return;
       }
 
       var xhr = new XMLHttpRequest();
       xhr.onreadystatechange = function() {
-        if (this.readyState == 4 && this.status == 200) {
-          alert('Saved device settings');
-          console.log(xhr.responseText);
+        if (this.readyState == 4) {
+          alert(this.status == 200 ? "Saved WiFi settings" : "Failed to save WiFi settings");
         }
       };
-
-      console.log(JSON.stringify(jsonData));
       xhr.open("POST", "/settings", true);
-      xhr.send(JSON.stringify(jsonData));
+      xhr.send(JSON.stringify({wifi: {ssid: ssid, password: password}}));
     }
-
   </script>
   <style>
   .Form-style{
@@ -515,13 +361,6 @@ const char webpage[] PROGMEM = R"=====(
     margin: 8px 0;
   }
 
-  .checkmark {
-    top: 0;
-    left: 0;
-    height: 2%;
-    width: 2%;
-    background-color: #eee;
-  }
 
   input {
     width: 60%;
@@ -592,15 +431,6 @@ const char webpage[] PROGMEM = R"=====(
     font-family: Trebuchet MS;
   }
 
-  .container {
-    background-color: white;
-    border-radius: 25px;
-    border: 1px solid black;
-    padding: 20px;
-    width: 60%;
-    margin-left: 20%;
-    margin-right: 20%;
-  }
 
   #background-wrap {
     bottom: 0;
@@ -730,12 +560,12 @@ bool connectToNetwork() {
     LOG_PRINTLN("saved ip address");
     strlcpy(ipAddress, ipToString(WiFi.localIP()).c_str(), sizeof(ipAddress));
     LOG_PRINTLN(ipAddress);
-    digitalWrite(WIFI_OFF_LED_PIN, LOW);
+    setWifiLed(LOW);
     return true;
   }
 
   LOG_PRINT("wasnt able to connect");
-  digitalWrite(WIFI_OFF_LED_PIN, HIGH);
+  setWifiLed(HIGH);
   
   return false;
 }
@@ -814,7 +644,7 @@ void handleSettingsUpdate(){
   }
 
   if (wifiChanged == true && wifiSuccess == true) {
-    publicIpAddressRequestAttempts = 0;
+    lastPublicIpAttemptAt = 0;
   }  
 
   if (sensorDataChanged == true) {
@@ -937,6 +767,7 @@ bool saveLdrSensorData(JsonVariant ldrDoc) {
     return false;
   }
   ldrData.valuesAreSet = false;
+  ldrLastSetupAttempt = 0;
   return saveJsonToSpiff("/ldr.json", ldrDoc);
 }
 
@@ -946,6 +777,7 @@ bool saveRelaySensorData(JsonVariant relayDoc) {
     return false;
   }
   relayData.valuesAreSet = false;
+  relayLastSetupAttempt = 0;
   return saveJsonToSpiff("/relay.json", relayDoc);
 }
 
@@ -959,6 +791,13 @@ bool setRelayValues() {
   String relaySensorData = getSerializedSpiff("/relay.json");
 
   JsonDocument relayDoc = getDeserializedJson(relaySensorData, 1024);
+  JsonDocument savedStates = getDeserializedJson(getSerializedSpiff(RELAY_STATE_PATH), 512);
+
+  // Clear relays from any previous settings so removed ones aren't still matched
+  for (int i = 0; i < MAX_RELAYS; ++i) {
+    relayData.pinNumber[i] = -1;
+    relayData.sensorName[i][0] = '\0';
+  }
 
   relayData.sensorCount = 0;
   for(int i = 0; i < MAX_RELAYS; ++i) {
@@ -989,6 +828,11 @@ bool setRelayValues() {
     LOG_PRINTF("relay pin is: %d\n", relayData.pinNumber[i]);
     pinMode(pinNumber, OUTPUT);
 
+    // Put the relay back how it was before the restart (off if never set)
+    relayData.currentReading[i] = savedStates[relayData.sensorName[i]] | false;
+    digitalWrite(pinNumber, relayData.currentReading[i] ? HIGH : LOW);
+    LOG_PRINTF("relay restored to: %s\n", relayData.currentReading[i] ? "on" : "off");
+
     LOG_PRINTF("relay interval is: %lu\n", relayData.interval[i]);
     
     relayData.sensorCount++;
@@ -1006,6 +850,7 @@ bool saveDhtSensorData(JsonVariant dhtData) {
     return false;
   }
   dhtSensor.valuesAreSet = false;
+  dhtLastSetupAttempt = 0;
   return saveJsonToSpiff("/dht.json", dhtData);
 }
 
@@ -1015,6 +860,7 @@ bool saveDallasSensorData(JsonVariant dallasData) {
     return false;
   }
   dallasTempData.valuesAreSet = false;
+  dallasLastSetupAttempt = 0;
   return saveJsonToSpiff("/dallas.json", dallasData);
 }
 
@@ -1040,47 +886,30 @@ String ipToString(IPAddress ip){
 }
 
 void getExternalIP() {
-  if (publicIpAddressRequestAttempts >= 5) {
-    LOG_PRINTF("Public ip request attemps has exceeded maximum allowed of %d \n", publicIpAddressRequestAttempts);
+  if (!isDue(lastPublicIpAttemptAt, PUBLIC_IP_RETRY_INTERVAL, millis())) {
     return;
   }
-  
+  lastPublicIpAttemptAt = millis();
+
   WiFiClient client;
-  HTTPClient https;
-  LOG_PRINTF(
-    "[HTTP] begin connecting to: %s \n",
-    EXTERNAL_IP_URL
-  );
-  
-  if (https.begin(client, EXTERNAL_IP_URL)) {
-    LOG_PRINT("[HTTP] GET...\n");
-    int httpCode = https.GET();
-    ++publicIpAddressRequestAttempts;
-    if (httpCode > 0) {
-      LOG_PRINTF("[HTTP] GET... code: %d\n", httpCode);
-      if (httpCode == HTTP_CODE_OK || httpCode == HTTP_CODE_MOVED_PERMANENTLY) {
-        String payload = https.getString();
-        LOG_PRINTLN("External IP Payload: ");
-        LOG_PRINTLN(payload);
+  HTTPClient http;
+  LOG_PRINTF("[HTTP] begin connecting to: %s \n", EXTERNAL_IP_URL);
 
-        LOG_PRINTLN("Attempting to deserialize externalIP");
-        JsonDocument externalIP = getDeserializedJson(payload, 512);
-
-        const char* extIp = externalIP["ip"].as<const char*>();
-        strlcpy(publicIpAddress, extIp ? extIp : "", sizeof(publicIpAddress));
-      } else {
-        LOG_PRINTLN("Not expecting response code for getting external IP");
-        delay(1000);
-      }
-    } else {
-        LOG_PRINTF("[HTTP] GET... failed, error: %s\n", https.errorToString(httpCode).c_str());
-        delay(1000);
-    }
-    https.end();
-  } else {    
-    LOG_PRINTF("[HTTP} Unable to connect\n");
-    delay(1000);
+  if (!http.begin(client, EXTERNAL_IP_URL)) {
+    LOG_PRINTLN("[HTTP] Unable to connect");
+    return;
   }
+
+  int httpCode = http.GET();
+  if (httpCode == HTTP_CODE_OK || httpCode == HTTP_CODE_MOVED_PERMANENTLY) {
+    JsonDocument externalIP = getDeserializedJson(http.getString(), 512);
+    const char* extIp = externalIP["ip"].as<const char*>();
+    strlcpy(publicIpAddress, extIp ? extIp : "", sizeof(publicIpAddress));
+    LOG_PRINTF("Public IP: %s\n", publicIpAddress);
+  } else {
+    LOG_PRINTF("[HTTP] public IP lookup failed: %s (%d)\n", http.errorToString(httpCode).c_str(), httpCode);
+  }
+  http.end();
 }
 
 
@@ -1508,37 +1337,26 @@ bool setDhtValues() {
     return true;
 }
 
-String buildLdrReadingsSensorUpdateRequest(bool force = false) {
-  LOG_PRINTLN("Building Ldr request");  
-  JsonDocument sensorUpdateRequest;
+// <!------------- Readings --------------!>
+// Every sensor type adds its due readings to one shared list, which is sent in a
+// single HTTPS request (one handshake instead of one per sensor type)
 
-  unsigned long currentTime = millis();
-  int jsonPositionTracker = 0;
+JsonObject addReading(JsonArray readings, const char* sensorType, const char* sensorName) {
+  JsonObject reading = readings.add<JsonObject>();
+  reading["sensorType"] = sensorType;
+  reading["sensorName"] = sensorName;
+  return reading["currentReadings"].to<JsonObject>();
+}
+
+void addLdrReadings(JsonArray readings, unsigned long now, bool force) {
   for (int i = 0; i < ldrData.sensorCount; ++i) {
-    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(ldrData.lastSentAt[i], ldrData.interval[i], currentTime));
-    if (isDue(ldrData.lastSentAt[i], ldrData.interval[i], currentTime) || force == true) {
-      ldrData.currentReading[i] = analogRead(ldrData.pinNumber[i]);
-      LOG_PRINTLN("LDR reading is: ");
-      LOG_PRINT(ldrData.currentReading[i]);
-      if (!isnan(ldrData.currentReading[i])) {
-        LOG_PRINT("sensor name:");
-        LOG_PRINTLN(ldrData.sensorName[i]);
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorType"] = LDRNAME;
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorName"] = ldrData.sensorName[i];
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["analog"] = String(ldrData.currentReading[i]);
-  
-        ldrData.lastSentAt[i] = currentTime;
-        ++jsonPositionTracker;
-      }
-    }
-  }
-  
-  String jsonData;
-  serializeJson(sensorUpdateRequest, jsonData);
-  LOG_PRINT("LDR json data to send: ");
-  LOG_PRINTLN(jsonData);    
+    if (!force && !isDue(ldrData.lastSentAt[i], ldrData.interval[i], now)) continue;
 
-  return jsonData;  
+    ldrData.currentReading[i] = analogRead(ldrData.pinNumber[i]);
+    LOG_PRINTF("LDR %s: %d\n", ldrData.sensorName[i], ldrData.currentReading[i]);
+    addReading(readings, LDRNAME, ldrData.sensorName[i])["analog"] = String(ldrData.currentReading[i]);
+    ldrData.lastSentAt[i] = now;
+  }
 }
 
 void resetDhtSensor(int i) {
@@ -1555,301 +1373,238 @@ void resetDhtSensor(int i) {
   dhtSensor.failedReads[i] = 0;
 }
 
-String buildDhtReadingSensorUpdateRequest(bool force = false) {
-  LOG_PRINTLN("Building dht request");  
-  JsonDocument sensorUpdateRequest;
-  unsigned long currentTime = millis();
-  int jsonPositionTracker = 0;
+void addDhtReadings(JsonArray readings, unsigned long now, bool force) {
   for (int i = 0; i < dhtSensor.sensorCount; ++i) {
-    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(dhtSensor.lastSentAt[i], dhtSensor.interval[i], currentTime));
-    if (isDue(dhtSensor.lastSentAt[i], dhtSensor.interval[i], currentTime) || force == true) {
-      dhtSensor.tempReading[i] = dhtSensors[i]->readTemperature();
-      dhtSensor.humidReading[i] = dhtSensors[i]->readHumidity();
-      LOG_PRINT("Temp is:");
-      LOG_PRINT(dhtSensor.tempReading[i]);
-      LOG_PRINTLN(" Celsius");
-      LOG_PRINT("Humidity: ");
-      LOG_PRINT(dhtSensor.humidReading[i]);
-      LOG_PRINTLN("%");     
-      if (!isnan(dhtSensor.tempReading[i]) && !isnan(dhtSensor.humidReading[i])) {
-        LOG_PRINT("sensor name:");
-        LOG_PRINTLN(dhtSensor.sensorName[i]);
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorType"] = DHTNAME;
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorName"] = dhtSensor.sensorName[i];
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["temperature"] = String(dhtSensor.tempReading[i]);
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["humidity"] = String(dhtSensor.humidReading[i]);   
-  
-        dhtSensor.lastSentAt[i] = currentTime;
-        dhtSensor.failedReads[i] = 0;
-        ++jsonPositionTracker;
-      } else {
-        ++dhtSensor.failedReads[i];
-        LOG_PRINTF("DHT read failed (%d in a row)\n", dhtSensor.failedReads[i]);
-        // Back off a few seconds rather than hammering the sensor every loop
-        dhtSensor.lastSentAt[i] = dhtSensor.interval[i] > DHT_RETRY_INTERVAL
-          ? currentTime - dhtSensor.interval[i] + DHT_RETRY_INTERVAL
-          : currentTime;
-        if (dhtSensor.failedReads[i] >= DHT_MAX_FAILED_READS) {
-          resetDhtSensor(i);
-        }
-      }
-    }
-  }
-  
-  String jsonData;
-  serializeJson(sensorUpdateRequest, jsonData);
-  LOG_PRINT("Dht json data to send: ");
-  LOG_PRINTLN(jsonData);    
+    if (!force && !isDue(dhtSensor.lastSentAt[i], dhtSensor.interval[i], now)) continue;
 
-  return jsonData;  
-}
+    dhtSensor.tempReading[i] = dhtSensors[i]->readTemperature();
+    dhtSensor.humidReading[i] = dhtSensors[i]->readHumidity();
+    LOG_PRINTF("DHT %s: %.2f C, %.2f%%\n", dhtSensor.sensorName[i], dhtSensor.tempReading[i], dhtSensor.humidReading[i]);
 
-bool sendSensorUpdateRequest(const String& payload, const char* label) {
-  if (payload == "null" || payload.length() == 0) {
-    LOG_PRINTF("Aborting %s request, payload empty\n", label);
-    return false;
-  }
-  String url = buildHomeAppUrl(HOME_APP_CURRENT_READING);
-  String response = sendHomeAppHttpsRequest(url, payload, true);
-  LOG_PRINTF("%s response: %s\n", label, response.c_str());
-  return true;
-}
-
-bool sendDhtUpdateRequest(bool force = false) {
-  return sendSensorUpdateRequest(buildDhtReadingSensorUpdateRequest(force), "DHT");
-}
-
-bool sendLdrUpdateRequest(bool force = false) {
-  return sendSensorUpdateRequest(buildLdrReadingsSensorUpdateRequest(force), "LDR");
-}
-
-String buildShtUpdateRequest(bool force = false) {
-  LOG_PRINTLN("Building Sht request");  
-  JsonDocument sensorUpdateRequest;
-
-  unsigned long currentTime = millis();
-  int jsonPositionTracker = 0;
-  for (int i = 0; i < shtData.sensorCount; ++i) {
-    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(shtData.lastSentAt[i], shtData.interval[i], currentTime));
-    if (isDue(shtData.lastSentAt[i], shtData.interval[i], currentTime) || force == true) {
-      shtData.tempReading[i] = sht31[i]->readTemperature();
-      shtData.humidReading[i] = sht31[i]->readHumidity();
-      LOG_PRINT("Sht Temperature readings is: ");
-      LOG_PRINTLN(shtData.tempReading[i]);
-      LOG_PRINT("Sht Humidity readings is: ");
-      LOG_PRINTLN(shtData.humidReading[i]);
-      
-      if (!isnan(shtData.tempReading[i])) {
-        LOG_PRINT("sensor name:");
-        LOG_PRINTLN(shtData.sensorName[i]);
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorType"] = SHTNAME;
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["sensorName"] = shtData.sensorName[i];
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["temperature"] = String(shtData.tempReading[i]);
-        sensorUpdateRequest["sensorData"][jsonPositionTracker]["currentReadings"]["humidity"] = String(shtData.humidReading[i]);
-  
-        shtData.lastSentAt[i] = currentTime;
-        ++jsonPositionTracker;
-      }
-    }
-  }
-  
-  String jsonData;
-  serializeJson(sensorUpdateRequest, jsonData);
-  LOG_PRINT("SHT json data to send: ");
-  LOG_PRINTLN(jsonData);    
-
-  return jsonData;  
-}
-
-bool sendShtUpdateRequest(bool force = false) {
-  return sendSensorUpdateRequest(buildShtUpdateRequest(force), "SHT");
-}
-
-/////<!---END OF NETWORK METHODS---!>//////
-
-
-
-//<------- Dallas Sensor Functions -------------->
-bool setDallasValues() {
-  LOG_PRINTLN("Checking to see if dallas values are set");
-  if (!SPIFFS.exists("/dallas.json")) {
-    LOG_PRINTLN("No dallas spiff found no longer setting dallas values");
-    dallasTempData.settingsJsonExists = false;
-    return false;
-  }
-  
-  String dallasSensorSpiff = getSerializedSpiff("/dallas.json");  
-  if (dallasSensorSpiff.length() == 0) {
-    return false;
-  }
-  
-  LOG_PRINTLN("Deserialzing dallas json");
-  JsonDocument dallasDoc = getDeserializedJson(dallasSensorSpiff, 1256);
-
-  LOG_PRINTF("Max dallas sensors allowed %d\n", MAX_DALLAS_SENSORS);
-  for (int i = 0; i < MAX_DALLAS_SENSORS; ++i) {
-    if (dallasDoc[i]["sensorName"].isNull()) {     
-      if (i == 0) {
-        LOG_PRINTLN("Name check failed on first Dallas failed to set");    
-        return false;
-      }
-      LOG_PRINTF("Name check failed on %d Dallas sensor \n", i);
+    if (!isnan(dhtSensor.tempReading[i]) && !isnan(dhtSensor.humidReading[i])) {
+      JsonObject values = addReading(readings, DHTNAME, dhtSensor.sensorName[i]);
+      values["temperature"] = String(dhtSensor.tempReading[i]);
+      values["humidity"] = String(dhtSensor.humidReading[i]);
+      dhtSensor.lastSentAt[i] = now;
+      dhtSensor.failedReads[i] = 0;
       continue;
     }
 
-    strlcpy(dallasTempData.sensorName[i], dallasDoc[i]["sensorName"].as<const char*>(), sizeof(dallasTempData.sensorName[i]));
-    LOG_PRINTF("Dallas sensor name check %s", dallasTempData.sensorName[i]);
-    int readingInterval = dallasDoc[i]["readingInterval"].as<int>();
-    dallasTempData.interval[i] = readingInterval ? readingInterval : DEFAULT_READING_INTERVAL;
-    LOG_PRINTF("bus temp temperature send interval: %lu\n", dallasTempData.interval[i]);
+    ++dhtSensor.failedReads[i];
+    LOG_PRINTF("DHT read failed (%d in a row)\n", dhtSensor.failedReads[i]);
+    // Back off a few seconds rather than hammering the sensor every loop
+    dhtSensor.lastSentAt[i] = dhtSensor.interval[i] > DHT_RETRY_INTERVAL
+      ? now - dhtSensor.interval[i] + DHT_RETRY_INTERVAL
+      : now;
+    if (dhtSensor.failedReads[i] >= DHT_MAX_FAILED_READS) {
+      resetDhtSensor(i);
+    }
+  }
+}
+
+void addShtReadings(JsonArray readings, unsigned long now, bool force) {
+  for (int i = 0; i < shtData.sensorCount; ++i) {
+    if (!force && !isDue(shtData.lastSentAt[i], shtData.interval[i], now)) continue;
+
+    shtData.tempReading[i] = sht31[i]->readTemperature();
+    shtData.humidReading[i] = sht31[i]->readHumidity();
+    LOG_PRINTF("SHT %s: %.2f C, %.2f%%\n", shtData.sensorName[i], shtData.tempReading[i], shtData.humidReading[i]);
+
+    if (!isnan(shtData.tempReading[i])) {
+      JsonObject values = addReading(readings, SHTNAME, shtData.sensorName[i]);
+      values["temperature"] = String(shtData.tempReading[i]);
+      values["humidity"] = String(shtData.humidReading[i]);
+      shtData.lastSentAt[i] = now;
+    }
+  }
+}
+
+void addRelayReadings(JsonArray readings, unsigned long now, bool force) {
+  for (int i = 0; i < relayData.sensorCount; ++i) {
+    if (!force && !isDue(relayData.lastSentAt[i], relayData.interval[i], now)) continue;
+
+    addReading(readings, RELAYNAME, relayData.sensorName[i])["relay"] = relayData.currentReading[i];
+    relayData.lastSentAt[i] = now;
+  }
+}
+
+// Dallas sensors take up to 750 ms to measure. Rather than waiting, the measurement is
+// started on one loop and collected on a later one, so the device stays responsive.
+// A forced reading (ping) still waits, so it reports fresh values straight away.
+void addDallasReadings(JsonArray readings, unsigned long now, bool force) {
+  bool anyDue = force;
+  for (int i = 0; i < dallasTempData.nameCount && !anyDue; ++i) {
+    if (dallasTempData.hasAddress[i] && isDue(dallasTempData.lastSentAt[i], dallasTempData.interval[i], now)) {
+      anyDue = true;
+    }
+  }
+  if (!anyDue) return;
+
+  if (force) {
+    sensors.setWaitForConversion(true);
+    sensors.requestTemperatures();
+    sensors.setWaitForConversion(false);
+  } else if (!dallasTempData.conversionPending) {
+    sensors.requestTemperatures();
+    dallasTempData.conversionPending = true;
+    dallasTempData.conversionStartedAt = now;
+    return;
+  } else if (now - dallasTempData.conversionStartedAt < sensors.millisToWaitForConversion(sensors.getResolution())) {
+    return;
+  }
+  dallasTempData.conversionPending = false;
+
+  for (int i = 0; i < dallasTempData.nameCount; ++i) {
+    if (!dallasTempData.hasAddress[i]) continue;
+    if (!force && !isDue(dallasTempData.lastSentAt[i], dallasTempData.interval[i], now)) continue;
+
+    float temp = sensors.getTempC(dallasTempData.address[i]);
+    LOG_PRINTF("Dallas %s: %.2f C\n", dallasTempData.sensorName[i], temp);
+    if (temp == DEVICE_DISCONNECTED_C) continue;
+
+    dallasTempData.tempReading[i] = temp;
+    addReading(readings, DALLASNNAME, dallasTempData.sensorName[i])["temperature"] = String(temp);
+    dallasTempData.lastSentAt[i] = now;
+  }
+}
+
+void sendAllActiveSensorData(bool force = false) {
+  JsonDocument request;
+  JsonArray readings = request["sensorData"].to<JsonArray>();
+  unsigned long now = millis();
+
+  if (dallasTempData.activeSensor) addDallasReadings(readings, now, force);
+  if (dhtSensor.activeSensor) addDhtReadings(readings, now, force);
+  if (relayData.activeSensor) addRelayReadings(readings, now, force);
+  if (ldrData.activeSensor) addLdrReadings(readings, now, force);
+  if (shtData.activeSensor) addShtReadings(readings, now, force);
+
+  if (readings.size() == 0) return;
+
+  String payload;
+  serializeJson(request, payload);
+  String response = sendHomeAppHttpsRequest(buildHomeAppUrl(HOME_APP_CURRENT_READING), payload, true);
+  LOG_PRINTF("Readings response: %s\n", response.c_str());
+}
+
+//<------- Dallas Sensor Functions -------------->
+bool setDallasValues() {
+  if (!SPIFFS.exists("/dallas.json")) {
+    LOG_PRINTLN("No dallas settings found");
+    dallasTempData.settingsJsonExists = false;
+    return false;
   }
 
-  int dallasSensorPinNumber = dallasDoc[0]["pinNumber"].as<int>();
-  dallasTempData.pinNumber = dallasSensorPinNumber;
+  JsonDocument dallasDoc = getDeserializedJson(getSerializedSpiff("/dallas.json"), 1256);
 
-  LOG_PRINTF("Dallas temp pin number is %d\n", dallasTempData.pinNumber);
+  dallasTempData.nameCount = 0;
+  for (int i = 0; i < MAX_DALLAS_SENSORS; ++i) {
+    if (dallasDoc[i]["sensorName"].isNull()) break;
 
-  dallasTempData.valuesAreSet = true;  
-  
+    strlcpy(dallasTempData.sensorName[i], dallasDoc[i]["sensorName"].as<const char*>(), sizeof(dallasTempData.sensorName[i]));
+    int readingInterval = dallasDoc[i]["readingInterval"].as<int>();
+    dallasTempData.interval[i] = readingInterval ? readingInterval : DEFAULT_READING_INTERVAL;
+    dallasTempData.hasAddress[i] = false;
+    ++dallasTempData.nameCount;
+    LOG_PRINTF("Dallas %s, interval %lu\n", dallasTempData.sensorName[i], dallasTempData.interval[i]);
+  }
+
+  if (dallasTempData.nameCount == 0) {
+    LOG_PRINTLN("No Dallas sensor names in settings");
+    return false;
+  }
+
+  dallasTempData.pinNumber = dallasDoc[0]["pinNumber"].as<int>();
+  LOG_PRINTF("Dallas pin %d\n", dallasTempData.pinNumber);
+
   return true;
 }
 
-bool findDallasSensor() {
-  LOG_PRINT("pin ");
-  LOG_PRINTLN(dallasTempData.pinNumber);
-  if (searchPinForOneWire(dallasTempData.pinNumber)) {
-    LOG_PRINTLN("Dallas sensor found");
-    return true;
+String dallasAddressToHex(const DeviceAddress address) {
+  char hex[17];
+  for (int i = 0; i < 8; ++i) {
+    snprintf(hex + i * 2, 3, "%02X", address[i]);
   }
-  LOG_PRINTLN("Dallas sensor not found");
-  return false;
+  return String(hex);
 }
 
-uint8_t searchPinForOneWire(int pin) {
-  LOG_PRINTLN("finding dallas sensor...");
-  OneWire ow(pin);
+// Matches each configured name to a physical sensor. A name keeps the sensor it had
+// before (saved in DALLAS_MAP_PATH) if that sensor is still on the wire; any names
+// left over take the remaining sensors in wire order (e.g. after a sensor is replaced)
+bool findDallasSensors() {
+  oneWire.begin(dallasTempData.pinNumber);
+  sensors.begin();
+  sensors.setWaitForConversion(false);
+  dallasTempData.conversionPending = false;
 
-  uint8_t address[8];
-  uint8_t count = 0;
-
-  if (ow.search(address)) {
-    LOG_PRINT("\nuint8_t pin");
-    LOG_PRINT(pin, DEC);
-    LOG_PRINTLN("[][8] = {");
-    do {
-      count++;
-      LOG_PRINTLN("  {");
-      for (uint8_t i = 0; i < 8; i++){
-        LOG_PRINT("0x");
-        if (address[i] < 0x10) LOG_PRINT("0");
-        LOG_PRINT(address[i], HEX);
-        if (i < 7) LOG_PRINT(", ");
-      }
-      LOG_PRINTLN("  },");
-    } while (ow.search(address));
-    LOG_PRINTLN("};");
-    LOG_PRINT("Number devices found: ");
-    dallasTempData.sensorCount = count;
-    LOG_PRINTLN(count);
-    oneWire.begin(pin);
-
-    return true;
-  }
-
-  return false;
-}
-
-String buildDallasReadingSensorUpdateRequest(bool force = false) {
-  LOG_PRINTLN("Building Dallas request");
-  JsonDocument sensorUpdateRequest;
-  unsigned long currentTime = millis();
-  LOG_PRINTF("current time: %lu\n", currentTime);
-  int jsonArrayIndex = 0;
-
-  for (int i = 0; i < dallasTempData.sensorCount; ++i) {
-    if (isDue(dallasTempData.lastSentAt[i], dallasTempData.interval[i], currentTime) || force == true) {
-      sensors.requestTemperatures();
-      break;
+  DeviceAddress found[MAX_DALLAS_SENSORS];
+  bool claimed[MAX_DALLAS_SENSORS] = {false};
+  int foundCount = 0;
+  int onWire = sensors.getDeviceCount();
+  for (int i = 0; i < onWire && foundCount < MAX_DALLAS_SENSORS; ++i) {
+    if (sensors.getAddress(found[foundCount], i)) {
+      LOG_PRINTF("Dallas found on wire: %s\n", dallasAddressToHex(found[foundCount]).c_str());
+      ++foundCount;
     }
   }
-  
-  for (int i = 0; i < dallasTempData.sensorCount; ++i) {
-    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(dallasTempData.lastSentAt[i], dallasTempData.interval[i], currentTime));
-    if (isDue(dallasTempData.lastSentAt[i], dallasTempData.interval[i], currentTime) || force == true) {
-      float tempReading = sensors.getTempCByIndex(i);
-      LOG_PRINT("Temp number:");
-      LOG_PRINT(i);
-      LOG_PRINT(" Tempreture is:");
-      LOG_PRINTLN(tempReading); 
-      dallasTempData.tempReading[i] = tempReading; 
-      if (dallasTempData.tempReading[i] != DEVICE_DISCONNECTED_C && !isnan(dallasTempData.tempReading[i])) {
-        LOG_PRINT("sensor name:");
-        LOG_PRINTLN(dallasTempData.sensorName[i]);
-        sensorUpdateRequest["sensorData"][jsonArrayIndex]["sensorType"] = DALLASNNAME;
-        sensorUpdateRequest["sensorData"][jsonArrayIndex]["sensorName"] = dallasTempData.sensorName[i];
-        sensorUpdateRequest["sensorData"][jsonArrayIndex]["currentReadings"]["temperature"] = String(dallasTempData.tempReading[i]);
-        LOG_PRINT("temp reading:");
-        LOG_PRINTLN(String(dallasTempData.tempReading[i]));
-
-        dallasTempData.lastSentAt[i] = currentTime;
-        ++jsonArrayIndex;
-      } 
-    }    
+  if (foundCount == 0) {
+    LOG_PRINTLN("No Dallas sensors found on the wire");
+    return false;
   }
-  String jsonData;
-  serializeJson(sensorUpdateRequest, jsonData);
-  LOG_PRINT("Dallas json data to send: ");
-  LOG_PRINTLN(jsonData);
 
-  return jsonData;
-}
+  JsonDocument savedMap = getDeserializedJson(getSerializedSpiff(DALLAS_MAP_PATH), 512);
 
-bool sendDallasUpdateRequest(bool force = false) {
-  return sendSensorUpdateRequest(buildDallasReadingSensorUpdateRequest(force), "Dallas");
+  // First pass: names whose saved sensor is still connected
+  for (int n = 0; n < dallasTempData.nameCount; ++n) {
+    dallasTempData.hasAddress[n] = false;
+    const char* savedHex = savedMap[dallasTempData.sensorName[n]].as<const char*>();
+    if (savedHex == nullptr) continue;
+    for (int f = 0; f < foundCount; ++f) {
+      if (!claimed[f] && dallasAddressToHex(found[f]) == savedHex) {
+        memcpy(dallasTempData.address[n], found[f], sizeof(DeviceAddress));
+        dallasTempData.hasAddress[n] = true;
+        claimed[f] = true;
+        break;
+      }
+    }
+  }
+
+  // Second pass: everything else, in wire order
+  for (int n = 0; n < dallasTempData.nameCount; ++n) {
+    if (dallasTempData.hasAddress[n]) continue;
+    for (int f = 0; f < foundCount; ++f) {
+      if (!claimed[f]) {
+        memcpy(dallasTempData.address[n], found[f], sizeof(DeviceAddress));
+        dallasTempData.hasAddress[n] = true;
+        claimed[f] = true;
+        break;
+      }
+    }
+  }
+
+  JsonDocument newMap;
+  dallasTempData.sensorCount = 0;
+  for (int n = 0; n < dallasTempData.nameCount; ++n) {
+    if (!dallasTempData.hasAddress[n]) {
+      LOG_PRINTF("No sensor on the wire for Dallas %s\n", dallasTempData.sensorName[n]);
+      continue;
+    }
+    newMap[dallasTempData.sensorName[n]] = dallasAddressToHex(dallasTempData.address[n]);
+    ++dallasTempData.sensorCount;
+  }
+  saveJsonToSpiff(DALLAS_MAP_PATH, newMap.as<JsonVariant>());
+
+  return dallasTempData.sensorCount > 0;
 }
 /////<!---END OF Dallas Sensor Methods ---!>//////
-
-//RelayFunctions
-String buildRelaySensorUpdateRequest(bool force = false) {
-  LOG_PRINTLN("Building Relay request");
-  JsonDocument sensorUpdateRequest;
-
-  unsigned long currentTime = millis();
-  LOG_PRINTF("current time: %lu\n", currentTime);
-  int jsonArrayIndex = 0;
-
-  for (int i = 0; i < relayData.sensorCount; ++i) {
-    LOG_PRINTF("next reading due in %lu ms\n", msUntilDue(relayData.lastSentAt[i], relayData.interval[i], currentTime));
-    if (isDue(relayData.lastSentAt[i], relayData.interval[i], currentTime) || force == true) {      
-      LOG_PRINT("sensor name:");
-      LOG_PRINTLN(relayData.sensorName[i]);
-      sensorUpdateRequest["sensorData"][jsonArrayIndex]["sensorType"] = RELAYNAME;
-      sensorUpdateRequest["sensorData"][jsonArrayIndex]["sensorName"] = relayData.sensorName[i];
-      sensorUpdateRequest["sensorData"][jsonArrayIndex]["currentReadings"]["relay"] = relayData.currentReading[i];
-      LOG_PRINT("relay reading:");
-      LOG_PRINTLN(relayData.currentReading[i]);
-
-      relayData.lastSentAt[i] = currentTime;
-      ++jsonArrayIndex;       
-    }        
-  }
-
-  String jsonData;
-  serializeJson(sensorUpdateRequest, jsonData);
-  LOG_PRINT("Relay json data to send: ");
-  LOG_PRINTLN(jsonData);
-
-  return jsonData;
-}
-
-bool sendRelayUpdateRequest(bool force = false) {
-  return sendSensorUpdateRequest(buildRelaySensorUpdateRequest(force), "Relay");
-}
 
 
 // Web Functions
 void resetDevice() {
-  const char* files[] = {"/device.json", "/wifi.json", "/dallas.json", "/dht.json", "/relay.json", "/sht.json", "/ldr.json"};
+  const char* files[] = {
+    "/device.json", "/wifi.json", "/dallas.json", "/dht.json", "/relay.json", "/sht.json", "/ldr.json",
+    DALLAS_MAP_PATH, RELAY_STATE_PATH
+  };
   for (const char* f : files) SPIFFS.remove(f);
   server.send(200, "application/json", "{\"status\":\"device reset\"}");
   ESP.restart();
@@ -1857,25 +1612,7 @@ void resetDevice() {
 
 void restartDevice() {
   server.send(200, "application/json", "{\"status\":\"ok\"}");
-  ESP.restart();  
-}
-
-void sendAllActiveSensorData(bool force = false) {
-  if (dallasTempData.activeSensor == true) {
-    sendDallasUpdateRequest(force);  
-  }
-  if (dhtSensor.activeSensor == true) {
-    sendDhtUpdateRequest(force);
-  }     
-  if (relayData.activeSensor == true) {
-    sendRelayUpdateRequest(force);
-  }
-  if (ldrData.activeSensor == true) {
-    sendLdrUpdateRequest(force);
-  }
-  if (shtData.activeSensor == true) {
-    sendShtUpdateRequest(force);
-  }
+  ESP.restart();
 }
 
 void handleDeleteSensor() {
@@ -1907,6 +1644,14 @@ void handleDeleteSensor() {
   for (auto& s : sensorEntries) {
     if (strcmp(sensorType, s.name) == 0) {
       SPIFFS.remove(s.path);
+      if (strcmp(s.name, "dallas") == 0) {
+        SPIFFS.remove(DALLAS_MAP_PATH);
+        dallasTempData.pinNumber = -1;
+      }
+      if (strcmp(s.name, "relay") == 0) {
+        SPIFFS.remove(RELAY_STATE_PATH);
+        for (int i = 0; i < MAX_RELAYS; ++i) relayData.pinNumber[i] = -1;
+      }
       *s.settingsJsonExists = false;
       *s.valuesAreSet = false;
       *s.activeSensor = false;
@@ -1953,15 +1698,9 @@ String getSerializedSpiff(String spiff) {
   LOG_PRINT("accessing spiff: ");
   LOG_PRINTLN(spiff);
   File deviceFile = SPIFFS.open(spiff, "r");
-  String deviceJson;
-
-  while(deviceFile.available()){
-    deviceJson += char(deviceFile.read());
-  }
+  String deviceJson = deviceFile.readString();
   deviceFile.close();
-  LOG_PRINTLN("Spiff closed successfully");
-  LOG_PRINTLN("whole json string from spiff:");
-  LOG_PRINTLN(deviceJson); //@DEBUG
+  LOG_PRINTLN(deviceJson);
 
   return deviceJson;
 }
@@ -1981,6 +1720,16 @@ void checkSensorSPIFFSExist() {
 
 //<---------- END OF SPIFF MEthods ------------------>
 
+void saveRelayStates() {
+  JsonDocument states;
+  for (int i = 0; i < MAX_RELAYS; ++i) {
+    if (relayData.pinNumber[i] >= 0 && relayData.sensorName[i][0] != '\0') {
+      states[relayData.sensorName[i]] = relayData.currentReading[i];
+    }
+  }
+  saveJsonToSpiff(RELAY_STATE_PATH, states.as<JsonVariant>());
+}
+
 void handleSwitchSensor() {
   LOG_PRINTLN("Handling SWITCH");
   String sensorSwitchRequest = server.arg("plain");
@@ -1998,7 +1747,7 @@ void handleSwitchSensor() {
 
   bool passed = false;
   for(int i = 0; i < MAX_RELAYS; ++i) {
-    if (relayData.pinNumber[i] == pinNumber && relayData.sensorName[i] == sensorSwitchJson["sensorName"]) {
+    if (relayData.pinNumber[i] == pinNumber && strcmp(relayData.sensorName[i], sensorSwitchJson["sensorName"].as<const char*>()) == 0) {
       LOG_PRINTLN("Sensor and pin matched marking as passed");
       passed = true;
       relayData.currentReading[i] = requestedReading;
@@ -2022,7 +1771,8 @@ void handleSwitchSensor() {
   } else {
     LOG_PRINTLN("Going High");
     digitalWrite(pinNumber, HIGH);  
-  }    
+  }
+  saveRelayStates();
   
   server.send(200, "application/json", "{\"status\":\"completed\"}");     
 }
@@ -2073,77 +1823,116 @@ void setup() {
   }
   
   checkSensorSPIFFSExist();
-  
+
+#if OTA_ENABLED
+  // Listens on whatever network the device is on, so it also works once WiFi reconnects
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() { LOG_PRINTLN("OTA update starting"); });
+  ArduinoOTA.onEnd([]() { LOG_PRINTLN("OTA update done, restarting"); });
+  ArduinoOTA.onError([](ota_error_t error) { LOG_PRINTF("OTA error %u\n", error); });
+  ArduinoOTA.begin();
+  LOG_PRINTLN("OTA ready");
+#endif
+
   LOG_PRINTLN("End of Setup");
 }
 
 
 
+// A sensor type is set up from its saved settings when they change. If setup fails
+// (e.g. sensor not connected) it is retried every SENSOR_SETUP_RETRY_INTERVAL
+bool sensorSetupDue(bool settingsJsonExists, bool valuesAreSet, unsigned long& lastAttemptAt) {
+  if (!settingsJsonExists || valuesAreSet || !isDue(lastAttemptAt, SENSOR_SETUP_RETRY_INTERVAL, millis())) {
+    return false;
+  }
+  lastAttemptAt = millis();
+  return true;
+}
+
+void setUpSensors() {
+  if (sensorSetupDue(dallasTempData.settingsJsonExists, dallasTempData.valuesAreSet, dallasLastSetupAttempt)) {
+    bool ok = setDallasValues() && findDallasSensors();
+    dallasTempData.valuesAreSet = ok;
+    dallasTempData.activeSensor = ok;
+    LOG_PRINTLN(ok ? "Dallas ready" : "Dallas setup failed, will retry");
+  }
+  if (sensorSetupDue(dhtSensor.settingsJsonExists, dhtSensor.valuesAreSet, dhtLastSetupAttempt)) {
+    bool ok = setDhtValues();
+    dhtSensor.valuesAreSet = ok;
+    dhtSensor.activeSensor = ok;
+    LOG_PRINTLN(ok ? "DHT ready" : "DHT setup failed, will retry");
+  }
+  if (sensorSetupDue(relayData.settingsJsonExists, relayData.valuesAreSet, relayLastSetupAttempt)) {
+    bool ok = setRelayValues();
+    relayData.valuesAreSet = ok;
+    relayData.activeSensor = ok;
+    LOG_PRINTLN(ok ? "Relays ready" : "Relay setup failed, will retry");
+  }
+  if (sensorSetupDue(ldrData.settingsJsonExists, ldrData.valuesAreSet, ldrLastSetupAttempt)) {
+    bool ok = setLdrValues();
+    ldrData.valuesAreSet = ok;
+    ldrData.activeSensor = ok;
+    LOG_PRINTLN(ok ? "LDR ready" : "LDR setup failed, will retry");
+  }
+  if (sensorSetupDue(shtData.settingsJsonExists, shtData.valuesAreSet, shtLastSetupAttempt)) {
+    bool ok = setShtValues();
+    shtData.valuesAreSet = ok;
+    shtData.activeSensor = ok;
+    LOG_PRINTLN(ok ? "SHT ready" : "SHT setup failed, will retry");
+  }
+}
+
+// Restart if free memory runs low, before HTTPS requests start failing
+void checkFreeHeap() {
+  if (!isDue(lastHeapCheckAt, HEAP_CHECK_INTERVAL, millis())) {
+    return;
+  }
+  lastHeapCheckAt = millis();
+
+  uint32_t freeHeap = ESP.getFreeHeap();
+  LOG_PRINTF("Free memory: %u bytes (largest block %u, fragmentation %u%%)\n",
+    freeHeap, ESP.getMaxFreeBlockSize(), ESP.getHeapFragmentation());
+
+  if (freeHeap < LOW_HEAP_THRESHOLD) {
+    LOG_PRINTLN("Free memory low, restarting");
+    delay(100);
+    ESP.restart();
+  }
+}
+
 void loop() {
   server.handleClient();
-  
-  if(WiFi.status() == WL_CONNECTED) {
-    if (deviceLoggedIn == true) {
+#if OTA_ENABLED
+  ArduinoOTA.handle();
+#endif
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (deviceLoggedIn) {
       sendAllActiveSensorData();
       if (isDue(lastIpUpdateAt, IP_UPDATE_INTERVAL, millis())) {
         updateDeviceIPAddress();
         lastIpUpdateAt = millis();
       }
-    } else {
-      LOG_PRINTLN("Device not loged in attempting to refresh token");
+    } else if (isDue(lastLoginAttemptAt, LOGIN_RETRY_INTERVAL, millis())) {
+      lastLoginAttemptAt = millis();
+      LOG_PRINTLN("Device not logged in, attempting login");
       deviceLoggedIn = deviceLogin();
-      if (deviceLoggedIn == false && deviceRegistered == false) {
+      if (!deviceLoggedIn && !deviceRegistered) {
         registerDevice();
+      }
+      if (deviceLoggedIn) {
+        // So that if the token later expires, the next login is tried straight away
+        lastLoginAttemptAt = 0;
       }
     }
     if (publicIpAddress[0] == '\0') {
       getExternalIP();
     }
-  } else {    
-    handleWifiReconnectionAttempt();  
+  } else {
+    handleWifiReconnectionAttempt();
   }
 
-
-  if (dallasTempData.settingsJsonExists == true && dallasTempData.valuesAreSet == false) {
-    setDallasValues();
-    if (dallasTempData.valuesAreSet == true) {
-      bool sensorActive = findDallasSensor();
-      if (sensorActive == true) {
-        dallasTempData.activeSensor = true;
-        LOG_PRINTLN("Starting Dallas sensor");
-        sensors.begin(); 
-      }
-    } 
-  }
-  if (dhtSensor.settingsJsonExists == true && dhtSensor.valuesAreSet == false) {
-    setDhtValues();
-    if (dhtSensor.valuesAreSet == true) {
-      LOG_PRINTLN("Starting Dht");
-      dhtSensor.activeSensor = true;
-    }     
-  }
-  if (relayData.settingsJsonExists == true && relayData.valuesAreSet == false) {
-    setRelayValues();
-    LOG_PRINTLN("Starting Relay");
-    relayData.activeSensor = true;
-  }
-  if (ldrData.settingsJsonExists == true && ldrData.valuesAreSet == false) {
-    setLdrValues();
-    LOG_PRINTLN("Starting LDRS");
-    ldrData.activeSensor = true;
-  } 
-
-  if (
-    shtData.settingsJsonExists == true
-    && shtData.valuesAreSet == false
-    && isDue(shtLastSetupAttempt, SENSOR_SETUP_RETRY_INTERVAL, millis())
-  ) {
-    shtLastSetupAttempt = millis();
-    bool shtSetSuccess = setShtValues();
-    if (shtSetSuccess == false) {
-      shtData.valuesAreSet = false;
-    }
-    LOG_PRINTLN("Starting SHT");
-    shtData.activeSensor = true;
-  }
+  setUpSensors();
+  checkFreeHeap();
 }
