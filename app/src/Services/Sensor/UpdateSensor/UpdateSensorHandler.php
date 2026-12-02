@@ -44,7 +44,7 @@ readonly class UpdateSensorHandler implements UpdateSensorInterface
         $validationErrors = $this->validator->validate($sensorToUpdate);
 
         if ($this->checkIfErrorsArePresent($validationErrors)) {
-            $this->getValidationErrorAsArray($validationErrors);
+            return $this->getValidationErrorAsArray($validationErrors);
         }
 
         return [];
