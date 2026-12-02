@@ -13,6 +13,7 @@ export default function CardCurrentReadingBuilder(
             cardViewID={cardData.cardViewID}
             sensorType={cardData.sensorType}
             sensorName={cardData.sensorName}
+            readingInterval={cardData.readingInterval}
             room={cardData.sensorRoom}
             cardIcon={cardData.cardIcon}
             cardColour={cardData.cardColour}

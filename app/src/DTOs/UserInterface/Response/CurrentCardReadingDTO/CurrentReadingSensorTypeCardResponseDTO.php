@@ -23,6 +23,8 @@ class CurrentReadingSensorTypeCardResponseDTO implements UserViewSensorTypeCardD
 
     private int $cardViewID;
 
+    private int $readingInterval;
+
     #[ArrayShape([StandardCardViewReadingResponseDTO::class|BoolCardViewReadingResponseDTO::class])]
     private array $sensorData;
 
@@ -36,6 +38,7 @@ class CurrentReadingSensorTypeCardResponseDTO implements UserViewSensorTypeCardD
         string $cardColour,
         int $cardViewID,
         array $sensorData,
+        int $readingInterval,
     ) {
         $this->sensorName = $sensorName;
         $this->sensorType = $sensorType;
@@ -44,6 +47,7 @@ class CurrentReadingSensorTypeCardResponseDTO implements UserViewSensorTypeCardD
         $this->cardColour = $cardColour;
         $this->cardViewID = $cardViewID;
         $this->sensorData = $sensorData;
+        $this->readingInterval = $readingInterval;
 
     }
 
@@ -80,6 +84,11 @@ class CurrentReadingSensorTypeCardResponseDTO implements UserViewSensorTypeCardD
     public function getCardViewID(): int
     {
         return $this->cardViewID;
+    }
+
+    public function getReadingInterval(): int
+    {
+        return $this->readingInterval;
     }
 
     public function getCardType(): string

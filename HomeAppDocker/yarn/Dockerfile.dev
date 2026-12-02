@@ -1,4 +1,4 @@
-# Dev: app code is mounted from ../app by docker-compose.yml; rebuilds assets on change.
+# Dev: app code is mounted from ../app by docker-compose.yml / docker-compose.dev.yml; rebuilds assets on change.
 FROM homeapp-node-base
 
 COPY ./yarn/docker-entrypoint.sh /usr/bin/docker-entrypoint

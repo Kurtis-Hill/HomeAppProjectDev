@@ -15,6 +15,7 @@ export function CurrentReadingDataDisplayFactory(props: CardReadingFactoryInterf
                     cardViewID={props.cardData.cardViewID}
                     sensorType={props.cardData.sensorType}
                     sensorName={props.cardData.sensorName}
+                    readingInterval={props.cardData.readingInterval}
                     room={props.cardData.sensorRoom}
                     cardIcon={props.cardData.cardIcon}
                     cardColour={props.cardData.cardColour}

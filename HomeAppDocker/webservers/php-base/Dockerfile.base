@@ -3,7 +3,9 @@
 #
 # Both images start from the apache variant so the PHP extensions are only
 # compiled once (this matters when building for ARM, where it is slow).
-FROM php:8.5-apache-trixie
+# PHP_VERSION can be changed per build (e.g. in .env for local docker-compose.yml) to try a new PHP version
+ARG PHP_VERSION=8.5
+FROM php:${PHP_VERSION}-apache-trixie
 
 WORKDIR /var/www/html
 

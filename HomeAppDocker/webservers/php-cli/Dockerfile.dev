@@ -1,4 +1,4 @@
-# Dev: app code is mounted from ../app by docker-compose.yml.
+# Dev: app code is mounted from ../app by docker-compose.yml / docker-compose.dev.yml.
 # The entrypoint runs composer install, migrations (dev + test) and fixtures on start.
 FROM homeapp-php-base
 
