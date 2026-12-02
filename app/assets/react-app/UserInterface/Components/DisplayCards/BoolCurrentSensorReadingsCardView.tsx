@@ -2,6 +2,7 @@ import * as React from 'react';
 import { SensorTypesEnum } from '../../../Sensors/Enum/SensorTypesEnum';
 import { BaseCard } from '../../../Common/Components/BaseCard';
 import { getSensorTypeColour } from '../../../Sensors/Enum/SensorTypeColours';
+import { isSensorOffline, OfflineBadge } from '../../../Common/SensorOfflineHelper';
 import { getFaPrefix } from '../../../Common/FontAwesomeHelper';
 
 interface BoolReadingData {
@@ -17,6 +18,7 @@ export function BoolCurrentSensorReadingsCardView(props: {
     cardViewID: number;
     sensorType: SensorTypesEnum;
     sensorName: string;
+    readingInterval?: number;
     room: string;
     sensorData: BoolReadingData[];
     cardIcon: string;
@@ -32,6 +34,7 @@ export function BoolCurrentSensorReadingsCardView(props: {
 
     const sensorRoom = props.room;
     const iconName   = (cardIcon ?? 'microchip').toLowerCase();
+    const offline    = isSensorOffline(sensorData.map((d) => d.updatedAt), props.readingInterval);
     const typeColour = getSensorTypeColour(String(sensorType));
 
     return (
@@ -61,6 +64,7 @@ export function BoolCurrentSensorReadingsCardView(props: {
                     >
                         {sensorType}
                     </span>
+                    {offline && <OfflineBadge />}
                 </div>
             </div>
 

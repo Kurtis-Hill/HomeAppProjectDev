@@ -27,6 +27,7 @@ class SensorTypeCardViewCurrentReadingDTOBuilder extends AbstractSensorTypeViewD
             $cardData['cardcolour_colour'],
             $cardData['cardview_cardViewID'],
             $formattedSensorData,
+            (int) $cardData['sensors_readingInterval'],
         );
     }
 }

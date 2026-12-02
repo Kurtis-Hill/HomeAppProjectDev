@@ -8,6 +8,7 @@ export interface CardSensorDataResponseInterface {
     sensorName: string,
     sensorRoom: string,
     sensorType: SensorTypesEnum,
+    readingInterval?: number,
     sensorData: Array<CurrentCardCurrentReadingResponse|BoolCurrentReadingResponse>
 }
 

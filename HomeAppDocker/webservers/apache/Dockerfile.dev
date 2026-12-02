@@ -1,4 +1,4 @@
-# Dev: app code is mounted from ../app by docker-compose.yml, Xdebug is enabled.
+# Dev: app code is mounted from ../app by docker-compose.yml / docker-compose.dev.yml, Xdebug is enabled.
 FROM homeapp-php-base
 
 RUN install-php-extensions xdebug \

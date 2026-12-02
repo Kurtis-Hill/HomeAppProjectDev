@@ -1,5 +1,6 @@
 # Shared base for the database (homeapp-mariadb-base): server and client config.
-FROM mariadb:12.3
+ARG MARIADB_VERSION=12.3
+FROM mariadb:${MARIADB_VERSION}
 
 COPY ./mariadb/50config/50-client.cnf /etc/mysql/mariadb.conf.d/50-client.cnf
 COPY ./mariadb/50config/50-server.cnf /etc/mysql/mariadb.conf.d/50-server.cnf

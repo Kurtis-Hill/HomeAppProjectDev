@@ -1,5 +1,6 @@
 # Shared base for the front-end build (homeapp-node-base).
-FROM node:26-alpine
+ARG NODE_VERSION=26
+FROM node:${NODE_VERSION}-alpine
 
 # Node 25+ images no longer ship Yarn; the project uses Yarn 1 (yarn.lock v1)
 RUN npm install -g yarn@1.22.22 \
