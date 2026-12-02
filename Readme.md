@@ -46,8 +46,8 @@ from the HomeAppDocker directory.
 
 There are three compose files in HomeAppDocker:
 <ul>
-    <li><b>docker-compose.yml</b> - local development. Builds straight from the Dockerfiles (no build.sh needed) and mounts the entrypoints and PHP config, so small changes only need <code>docker compose restart &lt;service&gt;</code>. To try a new PHP (or Node, MariaDB, Redis, RabbitMQ) version set e.g. <code>PHP_VERSION=8.6</code> in HomeAppDocker/.env and run <code>docker compose up -d --build</code>.</li>
-    <li><b>docker-compose.dev.yml</b> - runs the dev images built by <code>./build.sh dev</code>: <code>docker compose -f docker-compose.dev.yml up -d</code></li>
+    <li><b>docker-compose.yml</b> - local development. Builds straight from each Dockerfile.base (no build.sh needed, no Xdebug) and mounts the entrypoints and PHP config, so small changes only need <code>docker compose restart &lt;service&gt;</code>. To try a new PHP (or Node, MariaDB, Redis, RabbitMQ) version set e.g. <code>PHP_VERSION=8.6</code> in HomeAppDocker/.env and run <code>docker compose up -d --build</code>.</li>
+    <li><b>docker-compose.dev.yml</b> - runs the dev images built by <code>./build.sh dev</code> (includes Xdebug): <code>docker compose -f docker-compose.dev.yml up -d</code></li>
     <li><b>docker-compose.prod.yml</b> - production, using the images pushed to the registry.</li>
 </ul>
 Once a new version works locally, update its default in the matching Dockerfile.base so the dev and prod images use it too.
