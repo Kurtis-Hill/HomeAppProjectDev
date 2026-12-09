@@ -1,0 +1,173 @@
+# Dev images: runs the homeapp-*:dev images built by bake, the same way prod images are built.
+# Use this once a change works locally (docker-compose.yml) to check the real dev images.
+#   ./build.sh dev
+#   docker compose -f docker-compose.dev.yml up -d
+# docker-compose.override.yml is NOT loaded automatically with -f; add -f docker-compose.override.yml if you want it.
+services:
+  apache:
+    image: homeapp-apache:dev
+    container_name: '${APP_NAME}-php-apache-server'
+    ports:
+      - '${HTTPS_APP_PORT}:${HTTPS_APP_PORT}'
+      - '${SECONDARY_APP_PORT}:${SECONDARY_APP_PORT}'
+    environment:
+      APP_ENV: ${APP_ENV}
+      APP_NAME: ${APP_NAME}
+      APP_SECRET: ${APP_SECRET}
+      HTTPS_APP_PORT: ${HTTPS_APP_PORT}
+      SECONDARY_APP_PORT: ${SECONDARY_APP_PORT}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+      MARIADB_USER: ${MARIADB_USER}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD}
+      MARIADB_DATABASE: ${MARIADB_DATABASE}
+      REDIS_INTERNAL_PORT: ${REDIS_INTERNAL_PORT}
+      ELASTIC_SEARCH_HTTP_AUTH_PASSWORD: ${ELASTIC_SEARCH_HTTP_AUTH_PASSWORD}
+      ELASTIC_VERSION: ${ELASTIC_VERSION}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      PHP_MEMORY_LIMIT: ${PHP_MEMORY_LIMIT}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+    volumes:
+      - ../app:/var/www/html:cached
+      - ../SSL:/etc/ssl:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    depends_on:
+      php-cli:
+        condition: service_healthy
+      maria-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - HomeAppProjectNetwork
+
+  php-cli:
+    image: homeapp-php-cli:dev
+    container_name: '${APP_NAME}-php-cli-queue-proccessor'
+    environment:
+      APP_ENV: ${APP_ENV}
+      APP_NAME: ${APP_NAME}
+      HTTPS_APP_PORT: ${HTTPS_APP_PORT}
+      SECONDARY_APP_PORT: ${SECONDARY_APP_PORT}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+      MARIADB_USER: ${MARIADB_USER}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD}
+      MARIADB_DATABASE: ${MARIADB_DATABASE}
+      REDIS_INTERNAL_PORT: ${REDIS_INTERNAL_PORT}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      ELASTIC_SEARCH_HTTP_AUTH_PASSWORD: ${ELASTIC_SEARCH_HTTP_AUTH_PASSWORD}
+      ELASTIC_ENABLED: ${ELASTIC_ENABLED}
+      ELASTIC_VERSION: ${ELASTIC_VERSION}
+    healthcheck:
+      test: ["CMD", "php", "-v"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    volumes:
+      - ../app:/var/www/html:cached
+      - ../SSL:/etc/ssl/custom:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    depends_on:
+      maria-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - HomeAppProjectNetwork
+
+  maria-db:
+    image: homeapp-mariadb:dev
+    container_name: '${APP_NAME}-mariadb'
+    environment:
+      APP_ENV: ${APP_ENV}
+      MYSQL_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+      MYSQL_USER : ${MARIADB_USER}
+      MYSQL_PASSWORD: ${MARIADB_PASSWORD}
+      MYSQL_DATABASE: ${MARIADB_DATABASE}
+      MARIADB_INTERNAL_PORT: ${MARIADB_INTERNAL_PORT}
+    volumes:
+      - ./mariadb/db_data:/var/lib/mysql:rw,delegated
+      - ../SSL/custom:/etc/mysql/ssl:ro
+      - ./mariadb/dumps:/dumps
+      - ${BACKUP_DIRECTORY}:/backup:rw,delegated
+      - /etc/timezone:/etc/timezone:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - HomeAppProjectNetwork
+
+  yarn:
+    image: homeapp-yarn:dev
+    container_name: '${APP_NAME}-yarn'
+    environment:
+      APP_ENV: ${APP_ENV}
+      WEBPACK_PUBLIC_PATH: ${WEBPACK_PUBLIC_PATH:-/build}
+    volumes:
+      - ../app:/home/node/app/src:cached
+    networks:
+      - HomeAppProjectNetwork
+    depends_on:
+      - apache
+
+  rabbitmq:
+    image: homeapp-rabbitmq:dev
+    container_name: '${APP_NAME}-rabbitmq'
+    environment:
+        RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+        RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+    ports:
+      - '${RABBIT_MQ_INTERFACE_PORT}:15672'
+    volumes:
+        - ./rabbitmq/data/:/var/lib/rabbitmq:rw,delegated
+        - ./rabbitmq/HomeAppRabbitMQ.json:/etc/rabbitmq/definitions.json:ro
+        - /etc/localtime:/etc/localtime:ro
+        - /etc/timezone:/etc/timezone:ro
+    healthcheck:
+      # check_port_connectivity verifies all listeners including AMQP 5672 are
+      # actually accepting connections — unlike "ping" which only checks the
+      # Erlang node is alive (port 5672 may not be ready yet at that point).
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 15s
+      timeout: 30s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    networks:
+      - HomeAppProjectNetwork
+
+  redis:
+    image: homeapp-redis:dev
+    container_name: '${APP_NAME}-redis'
+    environment:
+      REDIS_INTERNAL_PORT: ${REDIS_INTERNAL_PORT}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    command:
+      - /bin/sh
+      - -c
+      - redis-server --requirepass "$${REDIS_PASSWORD:?REDIS_PASSWORD variable is not set}"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - HomeAppProjectNetwork
+
+networks:
+  HomeAppProjectNetwork:

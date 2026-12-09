@@ -1,15 +1,34 @@
-# Local development. Build the images first with ./build.sh dev, then: docker compose up -d
+# Local development: runs straight from each Dockerfile.base, no build.sh needed.
+#   docker compose up -d --build
+#
+# Entrypoints and PHP config are mounted from this folder, so changing them only needs a
+# restart, e.g. docker compose restart php-cli
+# To try a new version set PHP_VERSION, NODE_VERSION, MARIADB_VERSION, REDIS_VERSION or
+# RABBITMQ_VERSION in .env and run docker compose up -d --build. Once happy, change the default
+# in that Dockerfile.base so the dev and prod images use it too.
+#
+# No Xdebug here; that's in the dev images (./build.sh dev + docker-compose.dev.yml).
+
+# apache and php-cli share one PHP image
+x-php-build: &php-build
+  context: .
+  dockerfile: webservers/php-base/Dockerfile.base
+  args:
+    - PHP_VERSION
+
 services:
   apache:
-    image: homeapp-apache:dev
+    build: *php-build
+    image: homeapp-php:local
     container_name: '${APP_NAME}-php-apache-server'
+    entrypoint: ["sh", "/docker-entrypoint.sh", "-D", "FOREGROUND"]
     ports:
       - '${HTTPS_APP_PORT}:${HTTPS_APP_PORT}'
       - '${SECONDARY_APP_PORT}:${SECONDARY_APP_PORT}'
     environment:
       APP_ENV: ${APP_ENV}
       APP_NAME: ${APP_NAME}
-      APP_SECRET: ${APP_SECRET}x
+      APP_SECRET: ${APP_SECRET}
       HTTPS_APP_PORT: ${HTTPS_APP_PORT}
       SECONDARY_APP_PORT: ${SECONDARY_APP_PORT}
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
@@ -26,6 +45,8 @@ services:
     volumes:
       - ../app:/var/www/html:cached
       - ../SSL:/etc/ssl:ro
+      - ./webservers/apache/docker-entrypoint.sh:/docker-entrypoint.sh:ro
+      - ./webservers/apache/php-config/php.ini:/usr/local/etc/php/conf.d/extra-php-config.ini:ro
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
     depends_on:
@@ -42,8 +63,11 @@ services:
       - HomeAppProjectNetwork
 
   php-cli:
-    image: homeapp-php-cli:dev
+    build: *php-build
+    image: homeapp-php:local
     container_name: '${APP_NAME}-php-cli-queue-proccessor'
+    entrypoint: ["sh", "/docker-entrypoint.sh"]
+    command: ["php"]
     environment:
       APP_ENV: ${APP_ENV}
       APP_NAME: ${APP_NAME}
@@ -67,6 +91,9 @@ services:
     volumes:
       - ../app:/var/www/html:cached
       - ../SSL:/etc/ssl/custom:ro
+      - ./webservers/php-cli/docker-entrypoint.sh:/docker-entrypoint.sh:ro
+      - ./webservers/apache/php-config/php.ini:/usr/local/etc/php/conf.d/extra-php-config.ini:ro
+      - ./webservers/supervisor/:/etc/supervisor/conf.d/:ro
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
     depends_on:
@@ -81,7 +108,12 @@ services:
       - HomeAppProjectNetwork
 
   maria-db:
-    image: homeapp-mariadb:dev
+    build:
+      context: .
+      dockerfile: mariadb/Dockerfile.base
+      args:
+        - MARIADB_VERSION
+    image: homeapp-mariadb:local
     container_name: '${APP_NAME}-mariadb'
     environment:
       APP_ENV: ${APP_ENV}
@@ -94,6 +126,7 @@ services:
       - ./mariadb/db_data:/var/lib/mysql:rw,delegated
       - ../SSL/custom:/etc/mysql/ssl:ro
       - ./mariadb/dumps:/dumps
+      - ./mariadb/docker-entrypoint.sh:/docker-entrypoint-initdb.d/entrypoint.sh:ro
       - ${BACKUP_DIRECTORY}:/backup:rw,delegated
       - /etc/timezone:/etc/timezone:ro
     healthcheck:
@@ -105,20 +138,33 @@ services:
       - HomeAppProjectNetwork
 
   yarn:
-    image: homeapp-yarn:dev
+    build:
+      context: .
+      dockerfile: yarn/Dockerfile.base
+      args:
+        - NODE_VERSION
+    image: homeapp-yarn:local
     container_name: '${APP_NAME}-yarn'
+    entrypoint: ["sh", "/docker-entrypoint.sh"]
+    command: ["yarn"]
     environment:
       APP_ENV: ${APP_ENV}
       WEBPACK_PUBLIC_PATH: ${WEBPACK_PUBLIC_PATH:-/build}
     volumes:
       - ../app:/home/node/app/src:cached
+      - ./yarn/docker-entrypoint.sh:/docker-entrypoint.sh:ro
     networks:
       - HomeAppProjectNetwork
     depends_on:
       - apache
 
   rabbitmq:
-    image: homeapp-rabbitmq:dev
+    build:
+      context: .
+      dockerfile: rabbitmq/Dockerfile.base
+      args:
+        - RABBITMQ_VERSION
+    image: homeapp-rabbitmq:local
     container_name: '${APP_NAME}-rabbitmq'
     environment:
         RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
@@ -144,7 +190,12 @@ services:
       - HomeAppProjectNetwork
 
   redis:
-    image: homeapp-redis:dev
+    build:
+      context: .
+      dockerfile: redis/Dockerfile.base
+      args:
+        - REDIS_VERSION
+    image: homeapp-redis:local
     container_name: '${APP_NAME}-redis'
     environment:
       REDIS_INTERNAL_PORT: ${REDIS_INTERNAL_PORT}

@@ -3,7 +3,9 @@
 #
 # Both images start from the apache variant so the PHP extensions are only
 # compiled once (this matters when building for ARM, where it is slow).
-FROM php:8.5-apache-trixie
+# PHP_VERSION can be changed per build (e.g. in .env for local docker-compose.yml) to try a new PHP version
+ARG PHP_VERSION=8.5
+FROM php:${PHP_VERSION}-apache-trixie
 
 WORKDIR /var/www/html
 
@@ -33,3 +35,12 @@ ENV PHP_MEMORY_LIMIT=256M
 COPY ./webservers/apache/php-config/php.ini /usr/local/etc/php/conf.d/extra-php-config.ini
 
 RUN mkdir -p /var/www/html/assets/images/profile-pics /var/www/html/config/jwt
+
+# Apache site + modules (used by apache) and supervisor for the queue workers (used by php-cli).
+# Kept here so the local docker-compose.yml can run straight from this base image.
+RUN apt-get update -y \
+    && apt-get install -y --no-install-recommends supervisor \
+    && rm -rf /var/lib/apt/lists/* \
+    && a2enmod rewrite ssl remoteip
+COPY ./webservers/apache/sites-enabled/site.conf /etc/apache2/sites-available/000-default.conf
+COPY ./webservers/supervisor/ /etc/supervisor/conf.d/

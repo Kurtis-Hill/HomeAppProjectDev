@@ -3,6 +3,7 @@ import { CurrentSensorDataTypeStandardCard } from '../../Factories/CurrentReadin
 import { SensorTypesEnum } from '../../../Sensors/Enum/SensorTypesEnum';
 import { BaseCard } from '../../../Common/Components/BaseCard';
 import { getSensorTypeColour, getReadingTypeColour } from '../../../Sensors/Enum/SensorTypeColours';
+import { isSensorOffline, OfflineBadge } from '../../../Common/SensorOfflineHelper';
 import {getFaPrefix} from "../../../Common/FontAwesomeHelper";
 
 function formatUpdatedAt(updatedAt: string): string {
@@ -88,6 +89,7 @@ export function StandardCurrentSensorReadingsCardView(props: {
     cardViewID: number;
     sensorType: SensorTypesEnum;
     sensorName: string;
+    readingInterval?: number;
     room: string;
     sensorData: CurrentSensorDataTypeStandardCard[];
     cardIcon: string;
@@ -103,6 +105,7 @@ export function StandardCurrentSensorReadingsCardView(props: {
 
     const sensorRoom  = props.room;
     const iconName    = (cardIcon ?? 'microchip').toLowerCase();
+    const offline     = isSensorOffline(sensorData.map((d) => d.updatedAt), props.readingInterval);
     const typeColour  = getSensorTypeColour(String(sensorType));
 
     return (
@@ -132,6 +135,7 @@ export function StandardCurrentSensorReadingsCardView(props: {
                     >
                         {sensorType}
                     </span>
+                    {offline && <OfflineBadge />}
                 </div>
             </div>
 

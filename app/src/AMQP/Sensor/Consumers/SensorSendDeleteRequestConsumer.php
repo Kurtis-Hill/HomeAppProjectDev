@@ -22,7 +22,8 @@ readonly class SensorSendDeleteRequestConsumer implements ConsumerInterface
 {
     use ValidatorProcessorTrait;
 
-    private const URI = '/delete-sensor';
+    // No leading slash: the URL builder already adds one
+    private const URI = 'delete-sensor';
 
     public function __construct(
         private DeviceRepository $deviceRepository,

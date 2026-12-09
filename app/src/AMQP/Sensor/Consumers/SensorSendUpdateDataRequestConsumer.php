@@ -61,7 +61,10 @@ readonly class SensorSendUpdateDataRequestConsumer implements ConsumerInterface
                 $sensorUpdateRequestDTOsByDeviceID[] = $this->singleSensorUpdateRequestDTOBuilder->buildSensorUpdateRequestDTO($sensorToUpdate);
             }
 
-            $updateRequestResult = $this->updateDeviceSensorDataHandler->handleSensorsUpdateRequest($sensorUpdateRequestDTOsByDeviceID);
+            $updateRequestResult = $this->updateDeviceSensorDataHandler->handleSensorsUpdateRequest(
+                $sensorUpdateRequestDTOsByDeviceID,
+                $sensor->getDevice(),
+            );
             if ($updateRequestResult === false) {
                 $this->logger->error('Error processing sensor data to upload sensor not found, sensor ID: ' . $sensorUpdateEventDTO->getSensorID());
             } else {

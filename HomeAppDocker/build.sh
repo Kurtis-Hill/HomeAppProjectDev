@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the HomeApp images. Bases are always built first (see docker-bake.hcl).
 #
-#   ./build.sh dev                  Build dev images (homeapp-*:dev) for docker-compose.yml
+#   ./build.sh dev                  Build dev images (homeapp-*:dev) for docker-compose.dev.yml
 #   ./build.sh prod                 Build prod images for amd64 + arm64 (checks they build; nothing is saved)
 #   ./build.sh prod --push          Build prod images for amd64 + arm64 and push them to the registry
 #   ./build.sh prod --load          Build prod images for this machine only and load them into Docker (for testing)
@@ -40,7 +40,7 @@ fi
 case "$MODE" in
   dev)
     docker buildx bake -f docker-bake.hcl --builder default dev
-    echo "Dev images built. Start them with: docker compose up -d"
+    echo "Dev images built. Start them with: docker compose -f docker-compose.dev.yml up -d"
     ;;
 
   prod)

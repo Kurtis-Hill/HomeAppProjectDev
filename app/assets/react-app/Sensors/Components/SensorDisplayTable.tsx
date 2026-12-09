@@ -180,7 +180,7 @@ export function SensorDisplayTable(props: { sensor: SensorResponseInterface; ref
                     </span>
 
                     {/* Reading Interval */}
-                    <span className="sensor-info-label">Interval</span>
+                    <span className="sensor-info-label">Reading interval (ms)</span>
                     <span className="sensor-info-value">
                         {activeFormForUpdating.readingInterval && canEdit ? (
                             <FormInlineInput
@@ -198,7 +198,7 @@ export function SensorDisplayTable(props: { sensor: SensorResponseInterface; ref
                                 onClick={() => canEdit && toggleFormInput('readingInterval')}
                                 title={canEdit ? 'Click to edit' : undefined}
                             >
-                                {originalSensorData.current.readingInterval} ms
+                                {originalSensorData.current.readingInterval}
                             </span>
                         )}
                     </span>
