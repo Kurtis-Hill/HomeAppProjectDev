@@ -401,33 +401,72 @@ bool saveDeviceUserSettings(JsonObject doc) {
   return true; 
 }
 
+// Deletes a sensor type's settings file and resets its state. Returns false for an unknown type.
+bool clearSensorType(const char* sensorType) {
+  struct {
+    const char* name;
+    const char* path;
+    bool* settingsJsonExists;
+    bool* valuesAreSet;
+    bool* activeSensor;
+    int*  sensorCount;
+  } sensorEntries[] = {
+    {"dallas", "/dallas.json", &dallasTempData.settingsJsonExists, &dallasTempData.valuesAreSet, &dallasTempData.activeSensor, &dallasTempData.sensorCount},
+    {"dht",    "/dht.json",    &dhtSensor.settingsJsonExists,      &dhtSensor.valuesAreSet,      &dhtSensor.activeSensor,      &dhtSensor.sensorCount},
+    {"relay",  "/relay.json",  &relayData.settingsJsonExists,      &relayData.valuesAreSet,      &relayData.activeSensor,      &relayData.sensorCount},
+    {"ldr",    "/ldr.json",    &ldrData.settingsJsonExists,        &ldrData.valuesAreSet,        &ldrData.activeSensor,        &ldrData.sensorCount},
+    {"sht",    "/sht.json",    &shtData.settingsJsonExists,        &shtData.valuesAreSet,        &shtData.activeSensor,        &shtData.sensorCount},
+  };
+
+  for (auto& s : sensorEntries) {
+    if (strcmp(sensorType, s.name) == 0) {
+      SPIFFS.remove(s.path);
+      *s.settingsJsonExists = false;
+      *s.valuesAreSet = false;
+      *s.activeSensor = false;
+      *s.sensorCount = 0;
+      Serial.printf("Deleted sensor: %s\n", sensorType);
+      return true;
+    }
+  }
+  return false;
+}
+
 // Wrapper for saving sensor data for each sensor in different SPIFFS
 bool saveSensorDataToSpiff(JsonVariant doc) {
-  if (!doc["dallas"].isNull()) {
+  // An empty array for a sensor type means all its sensors were removed, so clear its settings file
+  const char* sensorTypes[] = {"dallas", "dht", "relay", "ldr", "sht"};
+  for (const char* type : sensorTypes) {
+    if (doc[type].is<JsonArray>() && doc[type].size() == 0) {
+      clearSensorType(type);
+    }
+  }
+
+  if (doc["dallas"].size() > 0) {
     if (!saveDallasSensorData(doc["dallas"])) {   
       Serial.println("failed to set Dallas Spiff");
     }  
   }
 
-  if (!doc["dht"].isNull()) {
+  if (doc["dht"].size() > 0) {
     if (!saveDhtSensorData(doc["dht"])) {
       Serial.println("No Dht data");
     }  
   }
 
-  if (!doc["relay"].isNull()) {
+  if (doc["relay"].size() > 0) {
     if (!saveRelaySensorData(doc["relay"])) {
       Serial.println("No relay data");
     }  
   }
 
-  if (!doc["ldr"].isNull()) {
+  if (doc["ldr"].size() > 0) {
     if (!saveLdrSensorData(doc["ldr"])) {
       Serial.println("No LDR data");
     }  
   }
 
-  if (!doc["sht"].isNull()) {
+  if (doc["sht"].size() > 0) {
     if (!saveShtSensorData(doc["sht"])) {
       Serial.println("No SHT data");
     }    
@@ -1380,39 +1419,16 @@ void handleDeleteSensor() {
   String body = server.arg("plain");
   JsonDocument doc = getDeserializedJson(body, 256);
 
-  if (doc["sensorType"].isNull()) {
+  if (!doc["sensorType"].is<const char*>()) {
     server.send(400, "application/json", "{\"status\":\"sensorType required\"}");
     return;
   }
 
   const char* sensorType = doc["sensorType"].as<const char*>();
 
-  struct {
-    const char* name;
-    const char* path;
-    bool* settingsJsonExists;
-    bool* valuesAreSet;
-    bool* activeSensor;
-    int*  sensorCount;
-  } sensorEntries[] = {
-    {"dallas", "/dallas.json", &dallasTempData.settingsJsonExists, &dallasTempData.valuesAreSet, &dallasTempData.activeSensor, &dallasTempData.sensorCount},
-    {"dht",    "/dht.json",    &dhtSensor.settingsJsonExists,      &dhtSensor.valuesAreSet,      &dhtSensor.activeSensor,      &dhtSensor.sensorCount},
-    {"relay",  "/relay.json",  &relayData.settingsJsonExists,      &relayData.valuesAreSet,      &relayData.activeSensor,      &relayData.sensorCount},
-    {"ldr",    "/ldr.json",    &ldrData.settingsJsonExists,        &ldrData.valuesAreSet,        &ldrData.activeSensor,        &ldrData.sensorCount},
-    {"sht",    "/sht.json",    &shtData.settingsJsonExists,        &shtData.valuesAreSet,        &shtData.activeSensor,        &shtData.sensorCount},
-  };
-
-  for (auto& s : sensorEntries) {
-    if (strcmp(sensorType, s.name) == 0) {
-      SPIFFS.remove(s.path);
-      *s.settingsJsonExists = false;
-      *s.valuesAreSet = false;
-      *s.activeSensor = false;
-      *s.sensorCount = 0;
-      Serial.printf("Deleted sensor: %s\n", sensorType);
-      server.send(200, "application/json", "{\"status\":\"ok\"}");
-      return;
-    }
+  if (clearSensorType(sensorType)) {
+    server.send(200, "application/json", "{\"status\":\"ok\"}");
+    return;
   }
 
   server.send(400, "application/json", "{\"status\":\"unknown sensorType\"}");
@@ -1612,6 +1628,7 @@ void loop() {
     } 
   }
   if (dhtSensor.settingsJsonExists == true && dhtSensor.valuesAreSet == false) {
+    setDhtValues();
     setDhtValues();
     if (dhtSensor.valuesAreSet == true) {
       Serial.println("Starting Dht");

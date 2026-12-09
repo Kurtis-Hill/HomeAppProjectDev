@@ -1,0 +1,5 @@
+# Server-only files: secrets, certificates and data
+.env
+ssl/
+initdb/
+backups/
